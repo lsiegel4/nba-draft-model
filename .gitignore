@@ -1,0 +1,28 @@
+# Python
+__pycache__/
+*.pyc
+*.pyo
+.Python
+*.egg-info/
+.venv/
+venv/
+
+# macOS
+.DS_Store
+
+# Data files — too large for git; regenerate via scrapers + pipeline
+data/raw/
+data/processed/
+data/features/*.csv
+data/features/*.png
+
+# Trained model binaries — regenerate via models.py
+data/features/models/
+
+# Jupyter
+.ipynb_checkpoints/
+notebooks/.ipynb_checkpoints/
+
+# IDE
+.vscode/
+.idea/

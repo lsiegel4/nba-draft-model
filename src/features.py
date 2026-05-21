@@ -77,7 +77,6 @@ CONTEXT_FEATURES = [
     "age_at_draft",
     "years_in_college",     # 1=Fr, 2=So, 3=Jr, 4=Sr
     "conf_tier",            # 1=power, 0=mid-major (kept as binary complement)
-    "recruit_rank",         # 0-100 scale (0 = unranked / unknown)
     "recruit_rank_adj",     # recruit_rank / years_in_college (freshman #80 > senior #80)
     "team_adj_em",          # Barttorvik AdjEM: continuous team strength (net pts/100 vs avg)
     "conf_avg_adj_em",      # mean AdjEM of all teams in same conference (SOS proxy)
@@ -85,6 +84,7 @@ CONTEXT_FEATURES = [
     "adj_bpm",              # bpm minus conference+year average (contextualizes vs competition level)
     "avg_teammate_bpm",     # mean BPM of teammates — talent environment proxy
     "bpm_vs_teammates",     # player BPM minus avg_teammate_bpm — stood out vs. carried
+    "freshman_factor",      # 1/years_in_college: 1.0=Fr, 0.5=So, 0.33=Jr, 0.25=Sr
 ]
 
 # Per-36-minute production (normalizes for playing time; helps limited-minute bigs)
@@ -219,6 +219,16 @@ def build_features(
         df["recruit_rank_adj"] = (df["recruit_rank"] / yrs).round(2)
     else:
         df["recruit_rank_adj"] = 0
+
+    # ── Freshman factor ───────────────────────────────────────────────────────
+    # Continuous youth signal: 1/years_in_college. Freshmen get 1.0, seniors
+    # get 0.25. Softer than a binary flag — sophomores still get partial credit,
+    # and the model can learn a gradient rather than a cliff.
+    if "years_in_college" in df.columns:
+        yrs_clipped = pd.to_numeric(df["years_in_college"], errors="coerce").clip(lower=1)
+        df["freshman_factor"] = (1.0 / yrs_clipped).round(4)
+    else:
+        df["freshman_factor"] = 0.25
 
     # ── Per-36-minute stats ───────────────────────────────────────────────────
     # Normalise counting stats for playing time. Helps limited-minute bigs

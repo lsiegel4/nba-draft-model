@@ -40,6 +40,12 @@ MIN_USAGE = 8.0    # minimum usage% to filter garbage-time players
 MIN_MINS = 10.0    # minimum minutes per game (filters garbage-time high-usage players)
 FUZZY_THRESHOLD = 82   # name-match threshold (0–100)
 
+# Nickname → full name mappings for combine matching.
+# Keys are Barttorvik names (normalized lowercase), values are NBA.com combine names.
+COMBINE_ALIASES = {
+    "aj dybantsa": "anicet dybantsa",
+}
+
 # Trend features: stats for which we compute YoY deltas
 TREND_STATS = [
     "bpm", "ts_pct", "usg_pct", "three_pct", "pts_per_game",
@@ -273,6 +279,7 @@ def attach_combine(
 
     for pidx, prow in prospects.iterrows():
         normed = normalize_name(prow["player_name"])
+        normed = COMBINE_ALIASES.get(normed, normed)
         match = best_match(normed, list(combine_names_normed.keys()), threshold=85)
         if match is None:
             continue

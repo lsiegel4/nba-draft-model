@@ -335,15 +335,27 @@ def train_value_regressor(
 # Prediction and ranking
 # ---------------------------------------------------------------------------
 
+def _minmax(s: pd.Series) -> pd.Series:
+    """Min-max normalize a Series to [0, 1]. Returns 0.5 if all values are equal."""
+    lo, hi = s.min(), s.max()
+    if hi == lo:
+        return pd.Series(0.5, index=s.index)
+    return (s - lo) / (hi - lo)
+
+
 def predict_draft_class(
     df_year: pd.DataFrame,
     tier_model: xgb.XGBClassifier,
     value_model: xgb.XGBRegressor,
     feature_names: list[str],
+    blend: bool = False,
 ) -> pd.DataFrame:
     """
     Apply both models to a draft class (one row per prospect).
     Returns a ranked DataFrame with probabilities and projected value.
+
+    If blend=True, ranks by blend_score = 0.75 * norm(tier_score) + 0.25 * norm(proj_vorp).
+    Both signals are min-max normalized within the prospect pool before blending.
     """
     X, _, _, _ = build_features(df_year)
     # Align columns
@@ -373,8 +385,14 @@ def predict_draft_class(
 
     results["proj_vorp_per_season"] = proj_vorp.round(3)
 
-    # Primary rank: tier_score (draftability + pick quality)
-    results = results.sort_values("tier_score", ascending=False).reset_index(drop=True)
+    if blend:
+        norm_tier = _minmax(results["tier_score"])
+        norm_vorp = _minmax(results["proj_vorp_per_season"])
+        results["blend_score"] = (0.75 * norm_tier + 0.25 * norm_vorp).round(4)
+        results = results.sort_values("blend_score", ascending=False).reset_index(drop=True)
+    else:
+        results = results.sort_values("tier_score", ascending=False).reset_index(drop=True)
+
     results.index = results.index + 1  # 1-indexed ranking
     results.index.name = "rank"
 
@@ -575,11 +593,11 @@ def explain_predictions(
 # Main
 # ---------------------------------------------------------------------------
 
-def run(predict_year: int | None = None, hybrid: bool = False):
+def run(predict_year: int | None = None, hybrid: bool = False, blend: bool = False):
     DATA_FEATURES.mkdir(parents=True, exist_ok=True)
 
     label_col = "hybrid_tier" if hybrid else "pick_tier"
-    rankings_suffix = "_hybrid" if hybrid else ""
+    rankings_suffix = ("_hybrid" if hybrid else "") + ("_blend" if blend else "")
     if hybrid:
         print("── HYBRID LABEL MODE ──")
         print(f"  Drafted players with ≥{HYBRID_MIN_SEASONS} NBA seasons relabeled by VORP/season")
@@ -682,16 +700,18 @@ def run(predict_year: int | None = None, hybrid: bool = False):
         print(f"  No data for {pred_yr} — run pipeline with that year first.")
         return tier_model, value_model, cv_results
 
-    rankings = predict_draft_class(df_prospect, tier_model, value_model, feature_names)
+    rankings = predict_draft_class(df_prospect, tier_model, value_model, feature_names, blend=blend)
     out_path = DATA_FEATURES / f"rankings_{pred_yr}{rankings_suffix}.csv"
     rankings.to_csv(out_path)
     print(f"Saved {len(rankings)} player rankings → {out_path}")
-    print("\nTop 30:")
-    print(rankings.head(30)[
-        ["player_name", "team", "role", "bpm", "ts_pct",
-         "p_lottery", "p_late_1st", "p_2nd_round", "draft_prob",
-         "proj_vorp_per_season"]
-    ].to_string())
+    rank_col = "blend_score" if blend else "tier_score"
+    print(f"\nTop 30 (sorted by {rank_col}):")
+    display_cols = ["player_name", "team", "role", "bpm", "ts_pct",
+                    "p_lottery", "p_late_1st", "p_2nd_round", "draft_prob",
+                    "tier_score", "proj_vorp_per_season"]
+    if blend:
+        display_cols.append("blend_score")
+    print(rankings.head(30)[display_cols].to_string())
 
     return tier_model, value_model, cv_results
 
@@ -704,6 +724,8 @@ if __name__ == "__main__":
                         help="Re-run holdout evaluation only (no retraining)")
     parser.add_argument("--hybrid", action="store_true",
                         help="Train with performance-adjusted labels (VORP-based) instead of pick position")
+    parser.add_argument("--blend", action="store_true",
+                        help="Rank by blend_score = 0.75*norm(tier_score) + 0.25*norm(proj_vorp)")
     parser.add_argument("--year", type=int, default=None,
                         help="Draft year to predict (default: PROSPECT_YEAR in config)")
     args = parser.parse_args()
@@ -725,7 +747,7 @@ if __name__ == "__main__":
         else:
             yr = args.year or PROSPECT_YEAR
             df_yr = df[df["draft_year_col"] == yr].copy()
-            rankings = predict_draft_class(df_yr, tier_model, value_model, feature_names)
+            rankings = predict_draft_class(df_yr, tier_model, value_model, feature_names, blend=args.blend)
             print(rankings.head(50).to_string())
     else:
-        run(predict_year=args.year, hybrid=args.hybrid)
+        run(predict_year=args.year, hybrid=args.hybrid, blend=args.blend)

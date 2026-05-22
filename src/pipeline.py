@@ -44,6 +44,10 @@ FUZZY_THRESHOLD = 82   # name-match threshold (0–100)
 # Keys are Barttorvik names (normalized lowercase), values are NBA.com combine names.
 COMBINE_ALIASES = {
     "aj dybantsa": "anicet dybantsa",
+    "mikel brown jr": "christopher brown jr",
+    "chris cenac jr": "christopher cenac jr",
+    "nick boyd": "nicholas boyd",
+    "nate ament": "nathaniel ament",
 }
 
 # Trend features: stats for which we compute YoY deltas
@@ -163,9 +167,18 @@ def build_prospect_pool(torvik: pd.DataFrame, draft_year: int) -> pd.DataFrame:
     year — i.e., played in the season ending that year and meets minimum thresholds.
     """
     season = torvik[torvik["season_year"] == draft_year].copy()
-    # Compute minutes per game if needed (min_pct × 0.4 ≈ MPG)
-    if "mins_per_game" not in season.columns and "min_pct" in season.columns:
-        season["mins_per_game"] = (season["min_pct"] * 0.4).round(1)
+    # Compute minutes per game from min_pct.
+    # min_pct = player_total_minutes / (team_total_games × 40) × 100
+    # So actual MPG = min_pct × 0.4 × (team_total_games / player_games_played)
+    # This corrects for players who miss games (injury/suspension): their
+    # min_pct is diluted across all team games, not just the ones they played.
+    # Barttorvik pre-computes mins_per_game = min_pct × 0.4, which is wrong
+    # for part-season players — we always override it when min_pct is available.
+    if "min_pct" in season.columns:
+        team_max_games = season.groupby("team")["games"].transform("max")
+        season["mins_per_game"] = (
+            season["min_pct"] * 0.4 * team_max_games / season["games"]
+        ).round(1)
     mask = (season["games"] >= MIN_GAMES) & (season["usg_pct"] >= MIN_USAGE)
     if "mins_per_game" in season.columns:
         mask = mask & (season["mins_per_game"] >= MIN_MINS)

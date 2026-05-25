@@ -311,20 +311,20 @@ def train_tier_classifier(
 def train_value_regressor(
     pool: pd.DataFrame,
     feature_names: list[str],
+    target: str = "vorp_per_season",
 ) -> xgb.XGBRegressor:
-    """Train VORP/season regressor on drafted players with valid outcomes."""
+    """Train VORP regressor on drafted players with valid outcomes."""
     drafted = pool[
         (pool["drafted"] == 1) &
-        pool["vorp_per_season"].notna()
+        pool[target].notna()
     ].copy()
 
     # Down-weight recent draft classes (less NBA data accumulated yet)
-    # Players from the last 2 training years get 0.5 weight
     max_year = drafted["draft_year_col"].max()
     weight = np.where(drafted["draft_year_col"] >= max_year - 1, 0.5, 1.0)
 
     X = drafted[feature_names].values
-    y = drafted["vorp_per_season"].values
+    y = drafted[target].values
 
     model = xgb.XGBRegressor(**REGRESSOR_PARAMS)
     model.fit(X, y, sample_weight=weight, verbose=False)
@@ -349,16 +349,16 @@ def predict_draft_class(
     value_model: xgb.XGBRegressor,
     feature_names: list[str],
     blend: bool = False,
+    peak: bool = False,
 ) -> pd.DataFrame:
     """
     Apply both models to a draft class (one row per prospect).
     Returns a ranked DataFrame with probabilities and projected value.
 
     If blend=True, ranks by blend_score = 0.75 * norm(tier_score) + 0.25 * norm(proj_vorp).
-    Both signals are min-max normalized within the prospect pool before blending.
+    If peak=True, the value column is proj_peak_vorp (trained on peak_vorp_3yr).
     """
     X, _, _, _ = build_features(df_year)
-    # Align columns
     X = X.reindex(columns=feature_names, fill_value=np.nan)
 
     tier_probs = tier_model.predict_proba(X.values)
@@ -374,8 +374,6 @@ def predict_draft_class(
     results["p_lottery"] = tier_probs[:, 3].round(3)
     results["draft_prob"] = (1 - tier_probs[:, 0]).round(3)
 
-    # Composite draft score: weighted pick tier probability
-    # Higher = projected as higher pick
     results["tier_score"] = (
         0 * tier_probs[:, 0] +
         1 * tier_probs[:, 1] +
@@ -383,17 +381,18 @@ def predict_draft_class(
         3 * tier_probs[:, 3]
     ).round(3)
 
-    results["proj_vorp_per_season"] = proj_vorp.round(3)
+    vorp_col = "proj_peak_vorp" if peak else "proj_vorp_per_season"
+    results[vorp_col] = proj_vorp.round(3)
 
     if blend:
         norm_tier = _minmax(results["tier_score"])
-        norm_vorp = _minmax(results["proj_vorp_per_season"])
+        norm_vorp = _minmax(results[vorp_col])
         results["blend_score"] = (0.75 * norm_tier + 0.25 * norm_vorp).round(4)
         results = results.sort_values("blend_score", ascending=False).reset_index(drop=True)
     else:
         results = results.sort_values("tier_score", ascending=False).reset_index(drop=True)
 
-    results.index = results.index + 1  # 1-indexed ranking
+    results.index = results.index + 1
     results.index.name = "rank"
 
     return results
@@ -593,11 +592,11 @@ def explain_predictions(
 # Main
 # ---------------------------------------------------------------------------
 
-def run(predict_year: int | None = None, hybrid: bool = False, blend: bool = False):
+def run(predict_year: int | None = None, hybrid: bool = False, blend: bool = False, peak: bool = False):
     DATA_FEATURES.mkdir(parents=True, exist_ok=True)
 
     label_col = "hybrid_tier" if hybrid else "pick_tier"
-    rankings_suffix = ("_hybrid" if hybrid else "") + ("_blend" if blend else "")
+    rankings_suffix = ("_hybrid" if hybrid else "") + ("_blend" if blend else "") + ("_peak" if peak else "")
     if hybrid:
         print("── HYBRID LABEL MODE ──")
         print(f"  Drafted players with ≥{HYBRID_MIN_SEASONS} NBA seasons relabeled by VORP/season")
@@ -663,7 +662,8 @@ def run(predict_year: int | None = None, hybrid: bool = False, blend: bool = Fal
     # ── Full model training ───────────────────────────────────────────────────
     print("\n── Training final models on all data ──")
     tier_model = train_tier_classifier(pool, feature_names, label_col=label_col)
-    value_model = train_value_regressor(pool, feature_names)
+    vorp_target = "peak_vorp_3yr" if peak else "vorp_per_season"
+    value_model = train_value_regressor(pool, feature_names, target=vorp_target)
 
     # Save models
     model_dir = DATA_FEATURES / "models"
@@ -671,7 +671,8 @@ def run(predict_year: int | None = None, hybrid: bool = False, blend: bool = Fal
     classifier_path = model_dir / f"tier_classifier{rankings_suffix}.pkl"
     with open(classifier_path, "wb") as f:
         pickle.dump(tier_model, f)
-    with open(model_dir / "value_regressor.pkl", "wb") as f:
+    value_regressor_name = "value_regressor_peak.pkl" if peak else "value_regressor.pkl"
+    with open(model_dir / value_regressor_name, "wb") as f:
         pickle.dump(value_model, f)
     pd.Series(feature_names).to_csv(model_dir / "feature_names.csv", index=False)
     print(f"Models saved → {model_dir}/")
@@ -700,15 +701,16 @@ def run(predict_year: int | None = None, hybrid: bool = False, blend: bool = Fal
         print(f"  No data for {pred_yr} — run pipeline with that year first.")
         return tier_model, value_model, cv_results
 
-    rankings = predict_draft_class(df_prospect, tier_model, value_model, feature_names, blend=blend)
+    rankings = predict_draft_class(df_prospect, tier_model, value_model, feature_names, blend=blend, peak=peak)
     out_path = DATA_FEATURES / f"rankings_{pred_yr}{rankings_suffix}.csv"
     rankings.to_csv(out_path)
     print(f"Saved {len(rankings)} player rankings → {out_path}")
     rank_col = "blend_score" if blend else "tier_score"
     print(f"\nTop 30 (sorted by {rank_col}):")
+    vorp_col = "proj_peak_vorp" if peak else "proj_vorp_per_season"
     display_cols = ["player_name", "team", "role", "bpm", "ts_pct",
                     "p_lottery", "p_late_1st", "p_2nd_round", "draft_prob",
-                    "tier_score", "proj_vorp_per_season"]
+                    "tier_score", vorp_col]
     if blend:
         display_cols.append("blend_score")
     print(rankings.head(30)[display_cols].to_string())
@@ -726,6 +728,8 @@ if __name__ == "__main__":
                         help="Train with performance-adjusted labels (VORP-based) instead of pick position")
     parser.add_argument("--blend", action="store_true",
                         help="Rank by blend_score = 0.75*norm(tier_score) + 0.25*norm(proj_vorp)")
+    parser.add_argument("--peak", action="store_true",
+                        help="Train value regressor on peak_vorp_3yr instead of career avg vorp_per_season")
     parser.add_argument("--year", type=int, default=None,
                         help="Draft year to predict (default: PROSPECT_YEAR in config)")
     args = parser.parse_args()
@@ -737,7 +741,8 @@ if __name__ == "__main__":
         classifier_path = model_dir / f"tier_classifier{suffix}.pkl"
         with open(classifier_path, "rb") as f:
             tier_model = pickle.load(f)
-        with open(model_dir / "value_regressor.pkl", "rb") as f:
+        value_regressor_name = "value_regressor_peak.pkl" if args.peak else "value_regressor.pkl"
+        with open(model_dir / value_regressor_name, "rb") as f:
             value_model = pickle.load(f)
         feature_names = pd.read_csv(model_dir / "feature_names.csv").iloc[:, 0].tolist()
         df = pd.read_csv(DATA_PROCESSED / "full_dataset.csv", low_memory=False)
@@ -747,7 +752,7 @@ if __name__ == "__main__":
         else:
             yr = args.year or PROSPECT_YEAR
             df_yr = df[df["draft_year_col"] == yr].copy()
-            rankings = predict_draft_class(df_yr, tier_model, value_model, feature_names, blend=args.blend)
+            rankings = predict_draft_class(df_yr, tier_model, value_model, feature_names, blend=args.blend, peak=args.peak)
             print(rankings.head(50).to_string())
     else:
-        run(predict_year=args.year, hybrid=args.hybrid, blend=args.blend)
+        run(predict_year=args.year, hybrid=args.hybrid, blend=args.blend, peak=args.peak)

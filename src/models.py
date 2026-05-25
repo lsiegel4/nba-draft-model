@@ -638,7 +638,7 @@ def run(predict_year: int | None = None, hybrid: bool = False, blend: bool = Fal
         print(f"  Unchanged:               {label_stats['unchanged']}")
 
     # ── Leave-one-year-out CV ─────────────────────────────────────────────────
-    loyo_years = [y for y in TRAIN_YEARS if y >= 2013]  # enough prior data
+    loyo_years = [y for y in TRAIN_YEARS if y >= 2010]  # enough prior data
     print(f"\n── Leave-one-year-out CV ({len(loyo_years)} years) ──")
     cv_results = loyo_cross_val(pool, feature_names, loyo_years,
                                 label_col=label_col, verbose=True)

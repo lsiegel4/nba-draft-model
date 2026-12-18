@@ -2,15 +2,15 @@
 NBA Draft model training, evaluation, and prediction.
 
 Two models:
-  1. Draft Tier Classifier — predicts pick_tier (0=undrafted through 3=lottery)
-     using leave-one-year-out cross-validation.
+  1. Draft Tier Classifier — predicts pick_tier (0=undrafted through 3=lottery),
+     trained on final-college-season rows, evaluated with forward-chaining CV.
 
   2. NBA Value Regressor — predicts vorp_per_season for drafted players.
 
 Both use XGBoost. SHAP is used for interpretability.
 
 Usage:
-    python src/models.py              # train on 2008-2022, holdout eval on 2023-2024, predict 2025
+    python src/models.py              # CV + holdout (EVAL_YEARS), predict PROSPECT_YEAR
     python src/models.py --predict    # load saved model, predict 2025 class
     python src/models.py --holdout    # re-run holdout eval only (no retraining)
 """
@@ -41,9 +41,6 @@ warnings.filterwarnings("ignore", category=FutureWarning)
 # ---------------------------------------------------------------------------
 # Constants
 # ---------------------------------------------------------------------------
-
-# Per year: include all drafted + top N undrafted by BPM (realistic fringe pool)
-UNDRAFTED_POOL_PER_YEAR = 200
 
 # Hybrid label thresholds — career-average VORP/season (legacy / fallback)
 HYBRID_MIN_SEASONS = 3
@@ -90,31 +87,66 @@ REGRESSOR_PARAMS = {
 # Dataset preparation
 # ---------------------------------------------------------------------------
 
-def build_training_pool(
-    df: pd.DataFrame,
-    top_undrafted_per_year: int = UNDRAFTED_POOL_PER_YEAR,
-) -> pd.DataFrame:
+def build_training_pool(df: pd.DataFrame) -> pd.DataFrame:
     """
-    Build a balanced training pool:
-      - All drafted players
-      - Top N undrafted players per year (ranked by BPM, as a "fringe" pool)
+    Training pool = every player-season that was the player's final college
+    season (is_final_season == 1), drafted or not, with no BPM cutoff.
 
-    This avoids flooding the model with 3,800 walk-on players per year
-    who would never realistically be drafted.
+    Final-season rows only, because a returning player's earlier seasons are not
+    "undrafted" outcomes (he wasn't in that draft). No BPM cutoff, because
+    sampling negatives on a feature leaves low-BPM regions with zero negatives
+    and the model learns to call everyone there drafted.
     """
-    drafted = df[df["drafted"] == 1].copy()
-    undrafted = df[df["drafted"] == 0].copy()
+    return df[df["is_final_season"] == 1].reset_index(drop=True)
 
-    # Select top undrafted by BPM per year
-    top_undrafted = (
-        undrafted
-        .sort_values("bpm", ascending=False)
-        .groupby("draft_year_col")
-        .head(top_undrafted_per_year)
-    )
 
-    pool = pd.concat([drafted, top_undrafted], ignore_index=True)
-    return pool.reset_index(drop=True)
+def final_season_mask(df: pd.DataFrame) -> pd.Series | None:
+    """Boolean mask of final-season rows, or None if the flag is unknown for all rows."""
+    if "is_final_season" not in df.columns:
+        return None
+    flag = pd.to_numeric(df["is_final_season"], errors="coerce")
+    if flag.isna().all():
+        return None
+    return flag == 1
+
+
+def ranking_metrics(
+    probs: np.ndarray,
+    picks: np.ndarray,
+    hybrid_tier: np.ndarray | None = None,
+) -> dict:
+    """
+    Metrics for one draft class, computed from tier_score (the ranking score).
+
+    probs: (n, 4) class probabilities; picks: actual pick number, NaN if undrafted.
+      draft_auc     — AUC of tier_score for drafted vs. undrafted
+      lottery_auc   — AUC of p_lottery for pick ≤ 14
+      spearman_pick — Spearman(tier_score, pick) among drafted (sign flipped: higher = better)
+      ndcg60        — NDCG@60, relevance = 61 − pick (0 if undrafted)
+      prec30        — share of model top-30 that was drafted
+      n_prob50      — number of players with draft_prob > 0.5
+      ndcg60_hybrid — NDCG@60, relevance = 2^hybrid_tier − 1 (only if hybrid_tier given)
+    """
+    picks = np.asarray(picks, dtype=float)
+    tier_score = probs @ np.arange(4)
+    drafted = ~np.isnan(picks)
+    out = {}
+    try:
+        out["draft_auc"] = roc_auc_score(drafted, tier_score)
+        out["lottery_auc"] = roc_auc_score(np.nan_to_num(picks, nan=99) <= 14, probs[:, 3])
+    except ValueError:
+        pass
+    if drafted.sum() > 5:
+        out["spearman_pick"] = spearmanr(-tier_score[drafted], picks[drafted]).statistic
+    rel = np.where(drafted, 61 - np.nan_to_num(picks, nan=61), 0).clip(0)
+    out["ndcg60"] = ndcg_score(rel[None, :], tier_score[None, :], k=60)
+    order = np.argsort(-tier_score, kind="stable")
+    out["prec30"] = drafted[order][:30].mean()
+    out["n_prob50"] = int(((1 - probs[:, 0]) > 0.5).sum())
+    if hybrid_tier is not None:
+        rel_h = 2.0 ** np.asarray(hybrid_tier, dtype=float) - 1
+        out["ndcg60_hybrid"] = ndcg_score(rel_h[None, :], tier_score[None, :], k=60)
+    return out
 
 
 # ---------------------------------------------------------------------------
@@ -186,10 +218,10 @@ def build_hybrid_labels(pool: pd.DataFrame) -> tuple[pd.DataFrame, dict]:
 
 
 # ---------------------------------------------------------------------------
-# Leave-one-year-out cross-validation
+# Forward-chaining cross-validation
 # ---------------------------------------------------------------------------
 
-def loyo_cross_val(
+def forward_chain_cv(
     pool: pd.DataFrame,
     feature_names: list[str],
     years: list[int],
@@ -197,25 +229,24 @@ def loyo_cross_val(
     verbose: bool = True,
 ) -> dict:
     """
-    Leave-one-year-out CV for the draft tier classifier.
-    For each test year, train on all other years, predict on the test year.
-
-    Returns metrics aggregated across all test years.
+    Forward-chaining CV for the draft tier classifier: for each test year,
+    train only on earlier years of the pool, predict the test year's pool
+    (its final-season population). Metrics come from ranking_metrics() on
+    tier_score and are averaged across test years.
     """
-    all_probs = []
-    all_tiers = []
-    all_picks = []
-    all_players = []
-    all_years_out = []
+    all_probs, all_tiers, per_year = [], [], []
+    hybrid = label_col == "hybrid_tier"
 
     for test_year in years:
-        train_mask = pool["draft_year_col"] != test_year
+        train_mask = pool["draft_year_col"] < test_year
         test_mask = pool["draft_year_col"] == test_year
+        if not test_mask.any():
+            continue
 
         X_train = pool.loc[train_mask, feature_names].values
-        y_train = pool.loc[train_mask, label_col].values
+        y_train = pool.loc[train_mask, label_col].values.astype(int)
         X_test = pool.loc[test_mask, feature_names].values
-        y_test = pool.loc[test_mask, label_col].values
+        y_test = pool.loc[test_mask, label_col].values.astype(int)
 
         # Class weights: inverse frequency
         class_counts = np.bincount(y_train, minlength=4)
@@ -226,65 +257,46 @@ def loyo_cross_val(
         model.fit(X_train, y_train, sample_weight=sample_weights, verbose=False)
 
         probs = model.predict_proba(X_test)  # shape (n, 4)
+        picks = pd.to_numeric(pool.loc[test_mask, "pick_number"], errors="coerce").values
+        m = ranking_metrics(probs, picks, y_test if hybrid else None)
+        m.update({"year": test_year, "n_test": int(test_mask.sum()), "n_drafted": int((~np.isnan(picks)).sum())})
+        per_year.append(m)
         all_probs.append(probs)
         all_tiers.append(y_test)
-        all_picks.append(pool.loc[test_mask, "pick_number"].values)
-        all_players.append(pool.loc[test_mask, "player_name"].values)
-        all_years_out.append(np.full(test_mask.sum(), test_year))
 
         if verbose:
-            print(f"  {test_year}: n_test={test_mask.sum()}, "
-                  f"drafted={y_test.sum()}", end=" ")
+            line = (f"  {test_year}: n={m['n_test']}, drafted={m['n_drafted']} | "
+                    f"draft AUC={m.get('draft_auc', float('nan')):.3f} "
+                    f"ρ={m.get('spearman_pick', float('nan')):.3f} "
+                    f"NDCG@60={m['ndcg60']:.3f} P@30={m['prec30']:.2f} "
+                    f"#p>.5={m['n_prob50']}")
+            if hybrid:
+                line += f" NDCG@60(hybrid)={m['ndcg60_hybrid']:.3f}"
+            print(line)
 
-            # Quick metrics
-            pred_tier = probs.argmax(axis=1)
-            drafted_true = (y_test > 0).astype(int)
-            drafted_pred = (pred_tier > 0).astype(int)
-            drafted_prob = 1 - probs[:, 0]
-
-            if drafted_true.sum() > 0:
-                try:
-                    auc = roc_auc_score(drafted_true, drafted_prob)
-                    print(f"| draft AUC={auc:.3f}", end="")
-                except Exception:
-                    pass
-            print()
-
+    per_year = pd.DataFrame(per_year)
     all_probs = np.vstack(all_probs)
     all_tiers = np.concatenate(all_tiers)
-    all_picks = np.concatenate(all_picks)
-    all_players = np.concatenate(all_players)
-    all_years_out = np.concatenate(all_years_out)
-
-    # Aggregate metrics
-    pred_tier = all_probs.argmax(axis=1)
-    drafted_true = (all_tiers > 0).astype(int)
-    drafted_prob = 1 - all_probs[:, 0]
-    lottery_true = (all_tiers == 3).astype(int)
-    lottery_prob = all_probs[:, 3]
-
     results = {
+        "per_year": per_year,
         "probs": all_probs,
         "true_tier": all_tiers,
-        "pred_tier": pred_tier,
-        "picks": all_picks,
-        "players": all_players,
-        "years": all_years_out,
+        "pred_tier": all_probs.argmax(axis=1),
     }
-
-    if drafted_true.sum() > 0:
-        results["draft_auc"] = roc_auc_score(drafted_true, drafted_prob)
-        results["lottery_auc"] = roc_auc_score(lottery_true, lottery_prob)
-
-        # Spearman correlation between lottery probability and actual pick
-        drafted_mask = all_picks > 0
-        if drafted_mask.sum() > 5:
-            results["spearman_pick"] = spearmanr(
-                -lottery_prob[drafted_mask],  # negative because lower pick = better
-                all_picks[drafted_mask],
-            ).statistic
-
+    results.update(per_year.drop(columns=["year", "n_test", "n_drafted"]).mean().to_dict())
     return results
+
+
+def print_metrics(m: dict, indent: str = "  ") -> None:
+    """Print the averaged ranking metrics from forward_chain_cv / evaluate_holdout."""
+    print(f"{indent}Draft AUC (tier_score):        {m.get('draft_auc', float('nan')):.3f}")
+    print(f"{indent}Lottery AUC (p_lottery):       {m.get('lottery_auc', float('nan')):.3f}")
+    print(f"{indent}Spearman ρ (tier_score, pick): {m.get('spearman_pick', float('nan')):.3f}")
+    print(f"{indent}NDCG@60 (rel = 61 − pick):     {m.get('ndcg60', float('nan')):.3f}")
+    if "ndcg60_hybrid" in m:
+        print(f"{indent}NDCG@60 (rel = 2^hybrid − 1):  {m['ndcg60_hybrid']:.3f}")
+    print(f"{indent}Precision@30 (drafted):        {m.get('prec30', float('nan')):.3f}")
+    print(f"{indent}# draft_prob > 0.5 per class:  {m.get('n_prob50', float('nan')):.0f}")
 
 
 # ---------------------------------------------------------------------------
@@ -357,9 +369,21 @@ def predict_draft_class(
 
     If blend=True, ranks by blend_score = 0.75 * norm(tier_score) + 0.25 * norm(proj_vorp).
     If peak=True, the value column is proj_peak_vorp (trained on peak_vorp_3yr).
+
+    Only final-season rows are ranked when is_final_season is known for the
+    class; otherwise every row is ranked (board reads "if he declared").
     """
+    df_year = df_year.reset_index(drop=True)
     X, _, _, _ = build_features(df_year)
     X = X.reindex(columns=feature_names, fill_value=np.nan)
+
+    final = final_season_mask(df_year)
+    if final is None:
+        print("  WARNING: is_final_season unknown for this class (no next-season Torvik data) — "
+              "ranking ALL players; read the board as 'if he declared'.")
+    else:
+        df_year, X = df_year[final.values].reset_index(drop=True), X[final.values]
+        print(f"  Ranking {len(df_year)} final-season players.")
 
     tier_probs = tier_model.predict_proba(X.values)
     proj_vorp = value_model.predict(X.values)
@@ -399,7 +423,7 @@ def predict_draft_class(
 
 
 # ---------------------------------------------------------------------------
-# Holdout evaluation (2023, 2024)
+# Holdout evaluation (EVAL_YEARS)
 # ---------------------------------------------------------------------------
 
 def evaluate_holdout(
@@ -408,15 +432,19 @@ def evaluate_holdout(
     value_model: xgb.XGBRegressor,
     feature_names: list[str],
     eval_years: list[int],
+    hybrid: bool = False,
 ) -> dict:
     """
     True out-of-sample evaluation on years held out from training.
 
-    For metrics, uses the same pool construction as training (all drafted +
-    top-200 undrafted by BPM) so numbers are directly comparable to LOYO CV.
-    Also saves a full ranked sheet for each year with actual pick outcomes.
+    Metrics (ranking_metrics on tier_score) are computed on each year's
+    final-season population — the same population the model trains on and the
+    CV evaluates — and averaged across years. Also saves a ranked sheet of the
+    final-season rows for each year with actual pick outcomes.
+    If hybrid=True, also reports NDCG@60 against hybrid tiers (immature for
+    recent classes: few NBA seasons, so mostly equal to pick tier).
     """
-    all_probs, all_tiers, all_picks = [], [], []
+    per_year, all_probs, all_tiers = [], [], []
 
     for year in eval_years:
         df_year = df[df["draft_year_col"] == year].copy()
@@ -424,48 +452,38 @@ def evaluate_holdout(
             print(f"  No data for {year} — skipping.")
             continue
 
-        # ── Feature matrix ────────────────────────────────────────────────────
+        # ── Feature matrix (built on the whole class, then restricted) ───────
         df_year = df_year.reset_index(drop=True)
         X_year, y_tier, _, _ = build_features(df_year)
         X_year = X_year.reindex(columns=feature_names, fill_value=np.nan)
         df_year["pick_tier"] = y_tier.values
 
-        # ── Filtered pool for comparable metrics ─────────────────────────────
-        drafted = df_year[df_year["drafted"] == 1]
-        undrafted = df_year[df_year["drafted"] == 0]
-        top_und = (
-            undrafted.sort_values("bpm", ascending=False)
-            .head(UNDRAFTED_POOL_PER_YEAR)
-        )
-        # Keep original df_year indices so we can look up X_year rows
-        pool_year = pd.concat([drafted, top_und])
+        final = final_season_mask(df_year)
+        if final is None:
+            print(f"  WARNING: is_final_season unknown for {year} — evaluating on all rows.")
+        else:
+            df_year, X_year = df_year[final.values].reset_index(drop=True), X_year[final.values]
 
-        X_pool = X_year.loc[pool_year.index]
-        probs_pool = tier_model.predict_proba(X_pool.values)
-        all_probs.append(probs_pool)
-        all_tiers.append(pool_year["pick_tier"].values)
-        picks_raw = pd.to_numeric(pool_year.get("pick_number"), errors="coerce")
-        all_picks.append(picks_raw.fillna(0).values)
-
-        # ── Full ranked sheet (all prospects) ─────────────────────────────────
-        probs_full = tier_model.predict_proba(X_year.values)
+        probs = tier_model.predict_proba(X_year.values)
         proj_vorp = value_model.predict(X_year.values)
+        picks = pd.to_numeric(df_year["pick_number"], errors="coerce").values
+        hybrid_tier = build_hybrid_labels(df_year)[0]["hybrid_tier"].values if hybrid else None
+        m = ranking_metrics(probs, picks, hybrid_tier)
+        m.update({"year": year, "n_test": len(df_year), "n_drafted": int((~np.isnan(picks)).sum())})
+        per_year.append(m)
+        all_probs.append(probs)
+        all_tiers.append(df_year["pick_tier"].values)
 
-        tier_score = (
-            1 * probs_full[:, 1] +
-            2 * probs_full[:, 2] +
-            3 * probs_full[:, 3]
-        )
-
+        # ── Ranked sheet (final-season prospects) ─────────────────────────────
         ranked = df_year[
             ["player_name", "team", "conference", "role", "bpm", "pts_per_game",
              "ts_pct", "pick_number", "pick_tier"]
         ].copy()
-        ranked["p_lottery"]   = probs_full[:, 3].round(3)
-        ranked["p_late_1st"]  = probs_full[:, 2].round(3)
-        ranked["p_2nd_round"] = probs_full[:, 1].round(3)
-        ranked["draft_prob"]  = (1 - probs_full[:, 0]).round(3)
-        ranked["tier_score"]  = tier_score.round(3)
+        ranked["p_lottery"]   = probs[:, 3].round(3)
+        ranked["p_late_1st"]  = probs[:, 2].round(3)
+        ranked["p_2nd_round"] = probs[:, 1].round(3)
+        ranked["draft_prob"]  = (1 - probs[:, 0]).round(3)
+        ranked["tier_score"]  = (probs @ np.arange(4)).round(3)
         ranked["proj_vorp"]   = proj_vorp.round(3)
         ranked = ranked.sort_values("tier_score", ascending=False).reset_index(drop=True)
         ranked.index = ranked.index + 1
@@ -475,37 +493,20 @@ def evaluate_holdout(
         ranked.to_csv(out_path)
 
         # ── Per-year console output ───────────────────────────────────────────
-        drafted_true = (pool_year["pick_tier"].values > 0).astype(int)
-        drafted_prob = 1 - probs_pool[:, 0]
-        lottery_true = (pool_year["pick_tier"].values == 3).astype(int)
-        lottery_prob = probs_pool[:, 3]
-        picks_arr = picks_raw.fillna(0).values
-
-        print(f"\n── Holdout {year} ──")
-        try:
-            dauc = roc_auc_score(drafted_true, drafted_prob)
-            lauc = roc_auc_score(lottery_true, lottery_prob)
-            print(f"  Draft AUC:   {dauc:.3f}")
-            print(f"  Lottery AUC: {lauc:.3f}")
-        except Exception:
-            pass
-        dm = picks_arr > 0
-        if dm.sum() > 5:
-            rho = spearmanr(-lottery_prob[dm], picks_arr[dm]).statistic
-            print(f"  Spearman ρ:  {rho:.3f}")
+        print(f"\n── Holdout {year} (n={m['n_test']} final-season, {m['n_drafted']} drafted) ──")
+        print_metrics(m)
 
         print(f"\n  Classification Report ({year}):")
         print(classification_report(
-            pool_year["pick_tier"].values,
-            probs_pool.argmax(axis=1),
+            df_year["pick_tier"].values,
+            probs.argmax(axis=1),
+            labels=[0, 1, 2, 3],
             target_names=["Undrafted", "2nd Round", "Late 1st", "Lottery"],
             zero_division=0,
         ))
 
         # Model top-30 vs actual
         print(f"  Top 30 by model (vs actual outcome):")
-        display_cols = ["player_name", "team", "p_lottery", "p_late_1st",
-                        "p_2nd_round", "draft_prob", "pick_number", "pick_tier"]
         pick_tier_label = {0: "Undrafted", 1: "2nd Rd", 2: "Late 1st", 3: "Lottery"}
         top30 = ranked.head(30).copy()
         top30["actual"] = top30["pick_tier"].map(pick_tier_label)
@@ -520,40 +521,25 @@ def evaluate_holdout(
             print(actual_lottery[["player_name", "team", "pick_number",
                                   "p_lottery", "draft_prob"]].to_string())
 
-        print(f"\n  Full rankings saved → {out_path}")
+        print(f"\n  Ranked sheet saved → {out_path}")
 
     # ── Aggregate across all eval years ──────────────────────────────────────
-    if not all_probs:
+    if not per_year:
         return {}
 
-    all_probs  = np.vstack(all_probs)
-    all_tiers  = np.concatenate(all_tiers)
-    all_picks  = np.concatenate(all_picks)
+    per_year = pd.DataFrame(per_year)
+    all_probs = np.vstack(all_probs)
+    all_tiers = np.concatenate(all_tiers)
+    results = {"per_year": per_year, "true_tier": all_tiers, "pred_tier": all_probs.argmax(axis=1)}
+    results.update(per_year.drop(columns=["year", "n_test", "n_drafted"]).mean().to_dict())
 
-    pred_tier    = all_probs.argmax(axis=1)
-    drafted_true = (all_tiers > 0).astype(int)
-    drafted_prob = 1 - all_probs[:, 0]
-    lottery_true = (all_tiers == 3).astype(int)
-    lottery_prob = all_probs[:, 3]
-
-    results = {"true_tier": all_tiers, "pred_tier": pred_tier}
-    try:
-        results["draft_auc"]   = roc_auc_score(drafted_true, drafted_prob)
-        results["lottery_auc"] = roc_auc_score(lottery_true, lottery_prob)
-    except Exception:
-        pass
-    dm = all_picks > 0
-    if dm.sum() > 5:
-        results["spearman_pick"] = spearmanr(-lottery_prob[dm], all_picks[dm]).statistic
-
-    print("\n── Holdout Summary (2023 + 2024 combined) ──")
-    print(f"  Draft AUC:   {results.get('draft_auc', float('nan')):.3f}")
-    print(f"  Lottery AUC: {results.get('lottery_auc', float('nan')):.3f}")
-    if "spearman_pick" in results:
-        print(f"  Spearman ρ:  {results['spearman_pick']:.3f}")
+    years_str = " + ".join(str(y) for y in per_year["year"])
+    print(f"\n── Holdout Summary ({years_str}, mean of per-year metrics) ──")
+    print_metrics(results)
     print("\n  Classification Report (combined):")
     print(classification_report(
-        all_tiers, pred_tier,
+        all_tiers, results["pred_tier"],
+        labels=[0, 1, 2, 3],
         target_names=["Undrafted", "2nd Round", "Late 1st", "Lottery"],
         zero_division=0,
     ))
@@ -592,6 +578,17 @@ def explain_predictions(
 # Main
 # ---------------------------------------------------------------------------
 
+def _prepare(df_part: pd.DataFrame) -> tuple[pd.DataFrame, list[str]]:
+    """Build features for a slice of full_dataset and attach them (plus labels) as columns."""
+    X_full, y_tier, y_vorp, feature_names = build_features(df_part)
+    out = df_part.reset_index(drop=True)
+    out["pick_tier"] = y_tier.values
+    out["vorp_per_season"] = y_vorp.values
+    for col in feature_names:
+        out[col] = X_full[col].values
+    return out, feature_names
+
+
 def run(predict_year: int | None = None, hybrid: bool = False, blend: bool = False, peak: bool = False):
     DATA_FEATURES.mkdir(parents=True, exist_ok=True)
 
@@ -605,25 +602,17 @@ def run(predict_year: int | None = None, hybrid: bool = False, blend: bool = Fal
 
     print("Loading full dataset …")
     df = pd.read_csv(DATA_PROCESSED / "full_dataset.csv", low_memory=False)
+    pred_yr = predict_year or PROSPECT_YEAR
 
     # Only use training years (where enough NBA data exists for outcome labels)
-    train_df = df[df["draft_year_col"].isin(TRAIN_YEARS)].copy()
-    print(f"Training rows: {len(train_df):,}")
-
     print("\nBuilding feature matrix …")
-    X_full, y_tier, y_vorp, feature_names = build_features(train_df)
-    train_df = train_df.reset_index(drop=True)
-    train_df["pick_tier"] = y_tier.values
-    train_df["vorp_per_season"] = y_vorp.values
-
-    for col in feature_names:
-        train_df[col] = X_full[col].values
-
+    train_df, feature_names = _prepare(df[df["draft_year_col"].isin(TRAIN_YEARS)])
+    print(f"Training rows: {len(train_df):,}")
     print(f"Features: {len(feature_names)}")
 
-    print("\nBuilding training pool (drafted + top undrafted) …")
+    print("\nBuilding training pool (final college season rows, no BPM cutoff) …")
     pool = build_training_pool(train_df)
-    print(f"Pool size: {len(pool):,} ({pool['drafted'].sum()} drafted, {(1-pool['drafted']).sum()} undrafted fringe)")
+    print(f"Pool size: {len(pool):,} ({pool['drafted'].sum()} drafted, {(1-pool['drafted']).sum()} undrafted)")
 
     # ── Hybrid label assignment ───────────────────────────────────────────────
     if hybrid:
@@ -636,17 +625,14 @@ def run(predict_year: int | None = None, hybrid: bool = False, blend: bool = Fal
         print(f"  Relabeled down (busts):  {label_stats['relabeled_down']}")
         print(f"  Unchanged:               {label_stats['unchanged']}")
 
-    # ── Leave-one-year-out CV ─────────────────────────────────────────────────
-    loyo_years = [y for y in TRAIN_YEARS if y >= 2010]  # enough prior data
-    print(f"\n── Leave-one-year-out CV ({len(loyo_years)} years) ──")
-    cv_results = loyo_cross_val(pool, feature_names, loyo_years,
-                                label_col=label_col, verbose=True)
+    # ── Forward-chaining CV ───────────────────────────────────────────────────
+    cv_years = [y for y in TRAIN_YEARS if y >= 2012]  # ≥4 earlier years to train on
+    print(f"\n── Forward-chaining CV ({cv_years[0]}–{cv_years[-1]}, train on earlier years only) ──")
+    cv_results = forward_chain_cv(pool, feature_names, cv_years,
+                                  label_col=label_col, verbose=True)
 
-    print("\n── CV Summary ──")
-    print(f"Draft AUC (drafted vs. undrafted): {cv_results.get('draft_auc', 'N/A'):.3f}")
-    print(f"Lottery AUC (lottery vs. rest):    {cv_results.get('lottery_auc', 'N/A'):.3f}")
-    if "spearman_pick" in cv_results:
-        print(f"Spearman ρ (lottery prob vs. pick): {cv_results['spearman_pick']:.3f}")
+    print("\n── CV Summary (final-season population, mean of per-year metrics) ──")
+    print_metrics(cv_results, indent="")
 
     # Breakdown by tier
     true_t = cv_results["true_tier"]
@@ -655,15 +641,35 @@ def run(predict_year: int | None = None, hybrid: bool = False, blend: bool = Fal
     print(f"\nClassification Report (CV, {tier_label}):")
     print(classification_report(
         true_t, pred_t,
+        labels=[0, 1, 2, 3],
         target_names=["Undrafted", "2nd Round", "Late 1st", "Lottery"],
         zero_division=0,
     ))
 
-    # ── Full model training ───────────────────────────────────────────────────
-    print("\n── Training final models on all data ──")
-    tier_model = train_tier_classifier(pool, feature_names, label_col=label_col)
+    # ── Models on TRAIN_YEARS: holdout evaluation (final model in hybrid mode) ─
+    print(f"\n── Training on {TRAIN_YEARS[0]}–{TRAIN_YEARS[-1]} ──")
+    holdout_model = train_tier_classifier(pool, feature_names, label_col=label_col)
     vorp_target = "peak_vorp_3yr" if peak else "vorp_per_season"
     value_model = train_value_regressor(pool, feature_names, target=vorp_target)
+
+    print(f"\n── Holdout Evaluation on {EVAL_YEARS} ──")
+    holdout_results = evaluate_holdout(df, holdout_model, value_model, feature_names, EVAL_YEARS,
+                                       hybrid=hybrid)
+
+    # ── Final tier model for the prediction year ─────────────────────────────
+    # Hybrid: NBA-outcome labels are immature after TRAIN_YEARS, keep that model.
+    # Regular: draft labels are final once the draft happens, so use every
+    # labeled final-season row from years before the prediction year.
+    if hybrid:
+        tier_model, final_pool = holdout_model, pool
+    else:
+        final_df, final_features = _prepare(df[df["draft_year_col"] < pred_yr])
+        assert final_features == feature_names
+        final_pool = build_training_pool(final_df)
+        print(f"\n── Training final tier model on {final_pool['draft_year_col'].min()}–"
+              f"{final_pool['draft_year_col'].max()} ({len(final_pool):,} final-season rows, "
+              f"{final_pool['drafted'].sum()} drafted) ──")
+        tier_model = train_tier_classifier(final_pool, feature_names, label_col=label_col)
 
     # Save models
     model_dir = DATA_FEATURES / "models"
@@ -677,13 +683,9 @@ def run(predict_year: int | None = None, hybrid: bool = False, blend: bool = Fal
     pd.Series(feature_names).to_csv(model_dir / "feature_names.csv", index=False)
     print(f"Models saved → {model_dir}/")
 
-    # ── Holdout evaluation (2023, 2024) ───────────────────────────────────────
-    print(f"\n── Holdout Evaluation on {EVAL_YEARS} ──")
-    holdout_results = evaluate_holdout(df, tier_model, value_model, feature_names, EVAL_YEARS)
-
     # ── SHAP importance ───────────────────────────────────────────────────────
     print("\nGenerating SHAP feature importance …")
-    X_sample = pool[feature_names].head(500)
+    X_sample = final_pool[feature_names].head(500)
     try:
         explain_predictions(
             tier_model, X_sample, feature_names,
@@ -693,7 +695,6 @@ def run(predict_year: int | None = None, hybrid: bool = False, blend: bool = Fal
         print(f"  SHAP plot failed: {e}")
 
     # ── Apply to current prospect year ───────────────────────────────────────
-    pred_yr = predict_year or PROSPECT_YEAR
     print(f"\n── Predicting {pred_yr} draft class ──")
     df_prospect = df[df["draft_year_col"] == pred_yr].copy()
 
@@ -748,7 +749,10 @@ if __name__ == "__main__":
         df = pd.read_csv(DATA_PROCESSED / "full_dataset.csv", low_memory=False)
 
         if args.holdout:
-            evaluate_holdout(df, tier_model, value_model, feature_names, EVAL_YEARS)
+            if not args.hybrid:
+                print("Note: the saved regular-mode classifier is trained on all years before the "
+                      "prediction year, so EVAL_YEARS may be in-sample here.")
+            evaluate_holdout(df, tier_model, value_model, feature_names, EVAL_YEARS, hybrid=args.hybrid)
         else:
             yr = args.year or PROSPECT_YEAR
             df_yr = df[df["draft_year_col"] == yr].copy()

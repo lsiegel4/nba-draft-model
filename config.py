@@ -12,13 +12,14 @@ DATA_FEATURES = ROOT / "data" / "features"
 
 # ── Draft year range ─────────────────────────────────────────────────────────
 # Training: 2008–2022 (players drafted by 2022 have ≥3 years of NBA data)
-# Evaluation target: 2023–2024 (recent holdout)
-# Prospecting: 2025 (current class, no NBA outcomes yet)
+# Evaluation target: 2023–2025 (recent holdout)
+# Prospecting: 2026 (current class, no NBA outcomes yet)
 TRAIN_YEARS = list(range(2008, 2023))    # draft years 2008–2022
-EVAL_YEARS = list(range(2023, 2025))     # 2023–2024 for holdout eval
+EVAL_YEARS = list(range(2023, 2026))     # 2023–2025 for holdout eval
 PROSPECT_YEAR = 2026                      # current class to predict
 
-ALL_SCRAPE_YEARS = list(range(2008, 2027))  # includes 2026 for Barttorvik
+# Includes 2027 (in-progress season) — used only to tell which 2026 players returned
+ALL_SCRAPE_YEARS = list(range(2008, 2028))
 
 # ── Draft tier thresholds ────────────────────────────────────────────────────
 # Used to define ordinal pick_tier target variable

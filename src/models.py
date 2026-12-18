@@ -34,7 +34,7 @@ from sklearn.metrics import (
 
 sys.path.insert(0, str(Path(__file__).parents[1]))
 from config import DATA_FEATURES, DATA_PROCESSED, EVAL_YEARS, PROSPECT_YEAR, RANDOM_STATE, TRAIN_YEARS
-from src.features import build_features
+from src.features import MARKET_FEATURES, build_features, fit_size_models
 
 warnings.filterwarnings("ignore", category=FutureWarning)
 
@@ -309,7 +309,7 @@ def train_tier_classifier(
     label_col: str = "pick_tier",
 ) -> xgb.XGBClassifier:
     """Train the draft tier classifier on all available data."""
-    X = pool[feature_names].values
+    X = pool[feature_names]
     y = pool[label_col].values
     class_counts = np.bincount(y, minlength=4)
     class_weights = np.where(class_counts > 0, len(y) / (4 * class_counts), 1.0)
@@ -335,7 +335,7 @@ def train_value_regressor(
     max_year = drafted["draft_year_col"].max()
     weight = np.where(drafted["draft_year_col"] >= max_year - 1, 0.5, 1.0)
 
-    X = drafted[feature_names].values
+    X = drafted[feature_names]
     y = drafted[target].values
 
     model = xgb.XGBRegressor(**REGRESSOR_PARAMS)
@@ -346,6 +346,11 @@ def train_value_regressor(
 # ---------------------------------------------------------------------------
 # Prediction and ranking
 # ---------------------------------------------------------------------------
+
+def _model_cols(model: xgb.XGBModel, X: pd.DataFrame) -> pd.DataFrame:
+    """The columns of X the model was trained on, in training order."""
+    return X[list(model.feature_names_in_)]
+
 
 def _minmax(s: pd.Series) -> pd.Series:
     """Min-max normalize a Series to [0, 1]. Returns 0.5 if all values are equal."""
@@ -362,6 +367,7 @@ def predict_draft_class(
     feature_names: list[str],
     blend: bool = False,
     peak: bool = False,
+    size_models: dict | None = None,
 ) -> pd.DataFrame:
     """
     Apply both models to a draft class (one row per prospect).
@@ -374,7 +380,7 @@ def predict_draft_class(
     class; otherwise every row is ranked (board reads "if he declared").
     """
     df_year = df_year.reset_index(drop=True)
-    X, _, _, _ = build_features(df_year)
+    X, _, _, _ = build_features(df_year, size_models=size_models)
     X = X.reindex(columns=feature_names, fill_value=np.nan)
 
     final = final_season_mask(df_year)
@@ -385,8 +391,8 @@ def predict_draft_class(
         df_year, X = df_year[final.values].reset_index(drop=True), X[final.values]
         print(f"  Ranking {len(df_year)} final-season players.")
 
-    tier_probs = tier_model.predict_proba(X.values)
-    proj_vorp = value_model.predict(X.values)
+    tier_probs = tier_model.predict_proba(_model_cols(tier_model, X))
+    proj_vorp = value_model.predict(_model_cols(value_model, X))
 
     results = df_year[["player_name", "team", "conference", "role",
                         "pts_per_game", "reb_per_game", "ast_per_game",
@@ -433,6 +439,7 @@ def evaluate_holdout(
     feature_names: list[str],
     eval_years: list[int],
     hybrid: bool = False,
+    size_models: dict | None = None,
 ) -> dict:
     """
     True out-of-sample evaluation on years held out from training.
@@ -454,7 +461,7 @@ def evaluate_holdout(
 
         # ── Feature matrix (built on the whole class, then restricted) ───────
         df_year = df_year.reset_index(drop=True)
-        X_year, y_tier, _, _ = build_features(df_year)
+        X_year, y_tier, _, _ = build_features(df_year, size_models=size_models)
         X_year = X_year.reindex(columns=feature_names, fill_value=np.nan)
         df_year["pick_tier"] = y_tier.values
 
@@ -464,8 +471,8 @@ def evaluate_holdout(
         else:
             df_year, X_year = df_year[final.values].reset_index(drop=True), X_year[final.values]
 
-        probs = tier_model.predict_proba(X_year.values)
-        proj_vorp = value_model.predict(X_year.values)
+        probs = tier_model.predict_proba(_model_cols(tier_model, X_year))
+        proj_vorp = value_model.predict(_model_cols(value_model, X_year))
         picks = pd.to_numeric(df_year["pick_number"], errors="coerce").values
         hybrid_tier = build_hybrid_labels(df_year)[0]["hybrid_tier"].values if hybrid else None
         m = ranking_metrics(probs, picks, hybrid_tier)
@@ -578,9 +585,9 @@ def explain_predictions(
 # Main
 # ---------------------------------------------------------------------------
 
-def _prepare(df_part: pd.DataFrame) -> tuple[pd.DataFrame, list[str]]:
+def _prepare(df_part: pd.DataFrame, size_models: dict) -> tuple[pd.DataFrame, list[str]]:
     """Build features for a slice of full_dataset and attach them (plus labels) as columns."""
-    X_full, y_tier, y_vorp, feature_names = build_features(df_part)
+    X_full, y_tier, y_vorp, feature_names = build_features(df_part, size_models=size_models)
     out = df_part.reset_index(drop=True)
     out["pick_tier"] = y_tier.values
     out["vorp_per_season"] = y_vorp.values
@@ -604,11 +611,21 @@ def run(predict_year: int | None = None, hybrid: bool = False, blend: bool = Fal
     df = pd.read_csv(DATA_PROCESSED / "full_dataset.csv", low_memory=False)
     pred_yr = predict_year or PROSPECT_YEAR
 
+    # Size models fitted once on every combine attendee, so single-class feature
+    # builds (holdout, prediction) fill size the same way as training does
+    size_models = fit_size_models(df)
+    print(f"Size fill models: {', '.join(c.replace('combine_', '') for c in size_models)}")
+
     # Only use training years (where enough NBA data exists for outcome labels)
     print("\nBuilding feature matrix …")
-    train_df, feature_names = _prepare(df[df["draft_year_col"].isin(TRAIN_YEARS)])
+    train_df, feature_names = _prepare(df[df["draft_year_col"].isin(TRAIN_YEARS)], size_models)
     print(f"Training rows: {len(train_df):,}")
-    print(f"Features: {len(feature_names)}")
+
+    # has_combine is market signal: the regular model predicts the market and
+    # keeps it; hybrid and value models estimate value and drop it
+    value_features = [f for f in feature_names if f not in MARKET_FEATURES]
+    tier_features = value_features if hybrid else feature_names
+    print(f"Features: {len(tier_features)} tier model, {len(value_features)} value model")
 
     print("\nBuilding training pool (final college season rows, no BPM cutoff) …")
     pool = build_training_pool(train_df)
@@ -628,7 +645,7 @@ def run(predict_year: int | None = None, hybrid: bool = False, blend: bool = Fal
     # ── Forward-chaining CV ───────────────────────────────────────────────────
     cv_years = [y for y in TRAIN_YEARS if y >= 2012]  # ≥4 earlier years to train on
     print(f"\n── Forward-chaining CV ({cv_years[0]}–{cv_years[-1]}, train on earlier years only) ──")
-    cv_results = forward_chain_cv(pool, feature_names, cv_years,
+    cv_results = forward_chain_cv(pool, tier_features, cv_years,
                                   label_col=label_col, verbose=True)
 
     print("\n── CV Summary (final-season population, mean of per-year metrics) ──")
@@ -648,13 +665,13 @@ def run(predict_year: int | None = None, hybrid: bool = False, blend: bool = Fal
 
     # ── Models on TRAIN_YEARS: holdout evaluation (final model in hybrid mode) ─
     print(f"\n── Training on {TRAIN_YEARS[0]}–{TRAIN_YEARS[-1]} ──")
-    holdout_model = train_tier_classifier(pool, feature_names, label_col=label_col)
+    holdout_model = train_tier_classifier(pool, tier_features, label_col=label_col)
     vorp_target = "peak_vorp_3yr" if peak else "vorp_per_season"
-    value_model = train_value_regressor(pool, feature_names, target=vorp_target)
+    value_model = train_value_regressor(pool, value_features, target=vorp_target)
 
     print(f"\n── Holdout Evaluation on {EVAL_YEARS} ──")
     holdout_results = evaluate_holdout(df, holdout_model, value_model, feature_names, EVAL_YEARS,
-                                       hybrid=hybrid)
+                                       hybrid=hybrid, size_models=size_models)
 
     # ── Final tier model for the prediction year ─────────────────────────────
     # Hybrid: NBA-outcome labels are immature after TRAIN_YEARS, keep that model.
@@ -663,13 +680,13 @@ def run(predict_year: int | None = None, hybrid: bool = False, blend: bool = Fal
     if hybrid:
         tier_model, final_pool = holdout_model, pool
     else:
-        final_df, final_features = _prepare(df[df["draft_year_col"] < pred_yr])
+        final_df, final_features = _prepare(df[df["draft_year_col"] < pred_yr], size_models)
         assert final_features == feature_names
         final_pool = build_training_pool(final_df)
         print(f"\n── Training final tier model on {final_pool['draft_year_col'].min()}–"
               f"{final_pool['draft_year_col'].max()} ({len(final_pool):,} final-season rows, "
               f"{final_pool['drafted'].sum()} drafted) ──")
-        tier_model = train_tier_classifier(final_pool, feature_names, label_col=label_col)
+        tier_model = train_tier_classifier(final_pool, tier_features, label_col=label_col)
 
     # Save models
     model_dir = DATA_FEATURES / "models"
@@ -685,10 +702,10 @@ def run(predict_year: int | None = None, hybrid: bool = False, blend: bool = Fal
 
     # ── SHAP importance ───────────────────────────────────────────────────────
     print("\nGenerating SHAP feature importance …")
-    X_sample = final_pool[feature_names].head(500)
+    X_sample = final_pool[tier_features].head(500)
     try:
         explain_predictions(
-            tier_model, X_sample, feature_names,
+            tier_model, X_sample, tier_features,
             save_path=DATA_FEATURES / "shap_tier_classifier.png",
         )
     except Exception as e:
@@ -702,7 +719,8 @@ def run(predict_year: int | None = None, hybrid: bool = False, blend: bool = Fal
         print(f"  No data for {pred_yr} — run pipeline with that year first.")
         return tier_model, value_model, cv_results
 
-    rankings = predict_draft_class(df_prospect, tier_model, value_model, feature_names, blend=blend, peak=peak)
+    rankings = predict_draft_class(df_prospect, tier_model, value_model, feature_names, blend=blend, peak=peak,
+                                   size_models=size_models)
     out_path = DATA_FEATURES / f"rankings_{pred_yr}{rankings_suffix}.csv"
     rankings.to_csv(out_path)
     print(f"Saved {len(rankings)} player rankings → {out_path}")
@@ -747,16 +765,19 @@ if __name__ == "__main__":
             value_model = pickle.load(f)
         feature_names = pd.read_csv(model_dir / "feature_names.csv").iloc[:, 0].tolist()
         df = pd.read_csv(DATA_PROCESSED / "full_dataset.csv", low_memory=False)
+        size_models = fit_size_models(df)
 
         if args.holdout:
             if not args.hybrid:
                 print("Note: the saved regular-mode classifier is trained on all years before the "
                       "prediction year, so EVAL_YEARS may be in-sample here.")
-            evaluate_holdout(df, tier_model, value_model, feature_names, EVAL_YEARS, hybrid=args.hybrid)
+            evaluate_holdout(df, tier_model, value_model, feature_names, EVAL_YEARS, hybrid=args.hybrid,
+                             size_models=size_models)
         else:
             yr = args.year or PROSPECT_YEAR
             df_yr = df[df["draft_year_col"] == yr].copy()
-            rankings = predict_draft_class(df_yr, tier_model, value_model, feature_names, blend=args.blend, peak=args.peak)
+            rankings = predict_draft_class(df_yr, tier_model, value_model, feature_names, blend=args.blend,
+                                           peak=args.peak, size_models=size_models)
             print(rankings.head(50).to_string())
     else:
         run(predict_year=args.year, hybrid=args.hybrid, blend=args.blend, peak=args.peak)

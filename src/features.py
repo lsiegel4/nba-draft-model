@@ -5,9 +5,12 @@ Transforms the raw merged dataset (full_dataset.csv) into a clean feature
 matrix (X) and target vectors (y_tier, y_vorp) ready for model training.
 
 Key decisions:
-  - Combine measurables are imputed by position group + year median (not global)
+  - Missing size measurements (height, weight, wingspan, reach) are predicted
+    from the player's own college profile; athletic tests, which box scores
+    can't predict, fall back to the position group + year median
   - Features are grouped into: production, rate/advanced, context, measurables
-  - Combine features are flagged with has_combine=0/1 for the model
+  - Combine features are flagged with has_combine=0/1 for the model. The flag
+    is market signal (the NBA's invite list), so only the regular model uses it
   - Feature set is versioned so EDA can compare different configurations
 
 Usage:
@@ -17,6 +20,7 @@ Usage:
 
 import numpy as np
 import pandas as pd
+import xgboost as xgb
 
 # ---------------------------------------------------------------------------
 # Feature column definitions
@@ -119,6 +123,33 @@ COMBINE_FEATURES = [
     "combine_bench_press",
 ]
 
+# Size measurements predicted from the player's own college profile when missing.
+# Cross-validated R² 0.53 (weight) to 0.86 (height); athletic tests only reach
+# 0.12–0.15, so they are not predicted.
+SIZE_FEATURES = [
+    "combine_height_no_shoes",
+    "combine_weight",
+    "combine_wingspan",
+    "combine_standing_reach",
+]
+
+# Inputs to the size models (plus a position code added in _size_profile)
+SIZE_PROFILE_FEATURES = [
+    "height_inches", "blk_pct", "orb_pct", "drb_pct", "stl_pct", "ast_pct",
+    "ft_rate", "rim_attempts_per_game", "rim_pct", "usg_pct", "foul_rate",
+    "age_at_draft", "two_pct", "three_pct", "ft_pct", "tov_pct",
+]
+
+SIZE_MODEL_PARAMS = dict(
+    n_estimators=300, max_depth=3, learning_rate=0.05, subsample=0.8,
+    colsample_bytree=0.8, min_child_weight=5, random_state=42, n_jobs=-1,
+)
+
+# Features that encode the market's own decisions (has_combine = the NBA's
+# combine invite list). The regular model predicts the market, so it keeps them;
+# hybrid and value models estimate player value and drop them.
+MARKET_FEATURES = ["has_combine"]
+
 ALL_FEATURES = (
     PRODUCTION_FEATURES +
     ADVANCED_FEATURES +
@@ -148,6 +179,62 @@ def _position_group(role: str) -> str:
 
 
 # ---------------------------------------------------------------------------
+# Size fill from the player's own profile
+# ---------------------------------------------------------------------------
+
+def _size_profile(df: pd.DataFrame) -> pd.DataFrame:
+    """Numeric inputs for the size models: SIZE_PROFILE_FEATURES + position code."""
+    X = pd.DataFrame(
+        {c: pd.to_numeric(df[c], errors="coerce") if c in df.columns else np.nan
+         for c in SIZE_PROFILE_FEATURES},
+        index=df.index,
+    )
+    roles = df["role"] if "role" in df.columns else pd.Series(None, index=df.index)
+    X["pos_code"] = roles.apply(_position_group).map({"Guard": 0, "Wing": 1, "Big": 2})
+    return X
+
+
+def fit_size_models(df: pd.DataFrame, min_rows: int = 50) -> dict[str, xgb.XGBRegressor]:
+    """
+    Fit one regressor per size measurement on every row that has it (combine
+    attendees). Targets are body measurements, not draft outcomes, and the combine
+    happens before the draft, so attendees from any year can be used.
+    """
+    X = _size_profile(df)
+    models = {}
+    for col in SIZE_FEATURES:
+        if col not in df.columns:
+            continue
+        y = pd.to_numeric(df[col], errors="coerce")
+        has = y.notna()
+        if has.sum() < min_rows:
+            continue
+        models[col] = xgb.XGBRegressor(**SIZE_MODEL_PARAMS).fit(X[has], y[has])
+    return models
+
+
+def fill_size_from_profile(df: pd.DataFrame, size_models: dict[str, xgb.XGBRegressor]) -> pd.DataFrame:
+    """Fill missing size measurements from the size models, then the derived columns."""
+    X = _size_profile(df)
+    for col, model in size_models.items():
+        # Every missing cell (non-attendees and the few attendees missing one
+        # measurement); real measurements are never overwritten
+        df[col] = pd.to_numeric(df[col], errors="coerce")
+        missing = df[col].isna()
+        if missing.any():
+            df.loc[missing, col] = model.predict(X[missing])
+
+    # Derived measurements follow the raw ones (real values are left as they are)
+    if "combine_wingspan_minus_height" in df.columns:
+        df["combine_wingspan_minus_height"] = df["combine_wingspan_minus_height"].fillna(
+            df["combine_wingspan"] - df["combine_height_no_shoes"])
+    if "combine_bmi_proxy" in df.columns:
+        df["combine_bmi_proxy"] = df["combine_bmi_proxy"].fillna(
+            df["combine_weight"] / df["combine_height_no_shoes"] ** 2 * 703)
+    return df
+
+
+# ---------------------------------------------------------------------------
 # Main feature builder
 # ---------------------------------------------------------------------------
 
@@ -155,6 +242,7 @@ def build_features(
     df: pd.DataFrame,
     impute_combine: bool = True,
     include_combine: bool = True,
+    size_models: dict[str, xgb.XGBRegressor] | None = None,
 ) -> tuple[pd.DataFrame, pd.Series, pd.Series, list[str]]:
     """
     Build feature matrix and target series from the merged dataset.
@@ -164,9 +252,13 @@ def build_features(
     df : DataFrame
         Output of pipeline.run() — one row per player per draft year.
     impute_combine : bool
-        If True, impute missing combine measurements using position+year medians.
+        If True, fill missing size measurements from the size models, then any
+        remaining combine gaps (athletic tests) with position+year medians.
     include_combine : bool
         If False, drop all combine columns (useful for ablation).
+    size_models : dict, optional
+        Output of fit_size_models(). If None, fitted on df itself — pass models
+        fitted on the full dataset when df is a single draft class.
 
     Returns
     -------
@@ -190,7 +282,14 @@ def build_features(
         df["has_combine"] = 0
 
     # ── Combine imputation ────────────────────────────────────────────────────
+    # Size from the player's own profile first; the medians below then only
+    # fill what's left (athletic tests). No "imputed" flag: it would be the
+    # same as has_combine.
     if impute_combine and combine_raw:
+        if size_models is None:
+            size_models = fit_size_models(df)
+        df = fill_size_from_profile(df, size_models)
+
         df["_pos_group"] = df["role"].apply(_position_group)
 
         for col in combine_raw:

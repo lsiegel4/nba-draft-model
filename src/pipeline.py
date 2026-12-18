@@ -17,6 +17,7 @@ Usage:
 import argparse
 import re
 import sys
+import unicodedata
 from pathlib import Path
 
 import numpy as np
@@ -38,7 +39,22 @@ from config import (
 MIN_GAMES = 10     # minimum games played to include a season
 MIN_USAGE = 8.0    # minimum usage% to filter garbage-time players
 MIN_MINS = 10.0    # minimum minutes per game (filters garbage-time high-usage players)
-FUZZY_THRESHOLD = 82   # name-match threshold (0–100)
+FUZZY_THRESHOLD = 82   # name-match threshold (0–100), name+college fallback
+PICK_NAME_THRESHOLD = 70  # looser name check when Torvik's own pick number agrees
+
+# BBRef college abbreviations → Torvik team name (both after normalize_college)
+COLLEGE_ALIASES = {
+    "unc": "north carolina",
+    "uconn": "connecticut",
+    "ole miss": "mississippi",
+    "pitt": "pittsburgh",
+    "umass": "massachusetts",
+    "central florida": "ucf",
+    "texas el paso": "utep",
+    "iupui": "iu indy",
+}
+# Tokens ignored when comparing college token sets ("Cal State Long Beach", "UW-Milwaukee")
+COLLEGE_NOISE_TOKENS = {"cal", "uw", "at", "of", "the"}
 
 # Nickname → full name mappings for combine matching.
 # Keys are Barttorvik names (normalized lowercase), values are NBA.com combine names.
@@ -61,12 +77,24 @@ TREND_STATS = [
 # Loaders
 # ---------------------------------------------------------------------------
 
+def _fix_bbref_name(name):
+    """Repair UTF-8-read-as-Latin-1 mojibake ("DÃ«min" → "Dëmin") and fold accents to ASCII."""
+    if not isinstance(name, str):
+        return name
+    try:
+        name = name.encode("latin-1").decode("utf-8")
+    except (UnicodeEncodeError, UnicodeDecodeError):
+        pass
+    name = unicodedata.normalize("NFKD", name)
+    return "".join(c for c in name if not unicodedata.combining(c)).strip()
+
+
 def load_bbref_draft() -> pd.DataFrame:
     path = DATA_PROCESSED / "bbref_draft_all.csv"
     if not path.exists():
         raise FileNotFoundError(f"BBRef draft file not found: {path}")
     df = pd.read_csv(path)
-    df["player_name"] = df["player_name"].str.strip()
+    df["player_name"] = df["player_name"].map(_fix_bbref_name)
     return df
 
 
@@ -113,6 +141,11 @@ def normalize_name(name: str) -> str:
     name = re.sub(r"[^a-z\s]", " ", name)
     name = re.sub(r"\s+", " ", name).strip()
     return name
+
+
+def _name_tokens(normed: str) -> set[str]:
+    """Name tokens of ≥3 letters, minus generational suffixes."""
+    return {t for t in normed.split() if len(t) >= 3 and t not in {"jr", "sr", "ii", "iii", "iv"}}
 
 
 def best_match(query: str, choices: list[str], threshold: int = FUZZY_THRESHOLD) -> str | None:
@@ -193,21 +226,57 @@ def build_prospect_pool(torvik: pd.DataFrame, draft_year: int) -> pd.DataFrame:
 # Draft outcome matching
 # ---------------------------------------------------------------------------
 
+def normalize_college(name: str) -> str:
+    """Normalize a BBRef college / Torvik team string for comparison."""
+    if not isinstance(name, str):
+        return ""
+    s = name.lower()
+    s = re.sub(r"^university of |^college of | university$", "", s.strip())
+    s = re.sub(r"[.'`()]", "", s)
+    s = re.sub(r"[^a-z0-9]+", " ", s)
+    s = re.sub(r"\bstate\b", "st", s)
+    s = re.sub(r"\btechnological\b", "tech", s)
+    s = re.sub(r"\s+", " ", s).strip()
+    return COLLEGE_ALIASES.get(s, s)
+
+
+def college_match(bbref_college: str, torvik_team: str) -> bool:
+    """
+    True if a BBRef college string and a Torvik team name are the same school.
+    Exact match after normalization/aliases, a near-identical string (typos), or
+    identical token sets once noise tokens are dropped ("Cal State Long Beach" vs
+    "Long Beach St.", "UW-Milwaukee" vs "Milwaukee"). Deliberately strict so that
+    "Michigan" ≠ "Michigan St." and "Texas" ≠ "Texas Tech".
+    """
+    a, b = normalize_college(bbref_college), normalize_college(torvik_team)
+    if not a or not b:
+        return False
+    if a == b or fuzz.token_sort_ratio(a, b) >= 92:
+        return True
+    return (set(a.split()) - COLLEGE_NOISE_TOKENS) == (set(b.split()) - COLLEGE_NOISE_TOKENS)
+
+
 def attach_draft_outcomes(
     prospects: pd.DataFrame,
     bbref_draft: pd.DataFrame,
     draft_year: int,
+    review: list | None = None,
 ) -> pd.DataFrame:
     """
-    Match BBRef drafted players to Torvik prospects by fuzzy name matching.
+    Match BBRef college draft picks to Torvik prospects (season == draft_year).
 
-    Logic:
-      1. Start with BBRef draft picks for this year (college players only —
-         skip international players with no college listed).
-      2. For each BBRef pick, find the best fuzzy name match in the Torvik
-         prospect pool.
-      3. Merge pick number + career stats into the matched Torvik row.
-      4. Torvik players with no BBRef match are labelled undrafted (pick_number=NaN).
+    Logic (each Torvik row can be matched at most once):
+      1. Torvik pick: Torvik's own torvik_draft_pick (keyed to the player) equals
+         the BBRef pick number AND (name similarity ≥ PICK_NAME_THRESHOLD or the
+         names share a first/last-name token — nicknames like "Bam"/"Edrice").
+      2. Fallback for picks still unmatched: name similarity ≥ FUZZY_THRESHOLD
+         AND the BBRef college matches the Torvik team.
+      3. Torvik players with no BBRef match are labelled undrafted (pick_number=NaN).
+    International / no-college picks are skipped. Picks that fail both steps stay
+    unmatched (e.g. gap-year players whose last college season was draft_year-1).
+
+    If `review` is a list, one dict per fallback match and per unmatched college
+    pick is appended to it for human review.
 
     Returns the prospects DataFrame with added columns:
       pick_number, round, bbref_id, career_ws, career_ws48,
@@ -229,28 +298,87 @@ def attach_draft_outcomes(
     if year_draft_college.empty:
         return prospects
 
-    # Build normalized name → index lookup for prospects
-    prospect_names_normed = {
-        normalize_name(row["player_name"]): idx
-        for idx, row in prospects.iterrows()
-    }
-
+    p_names = prospects["player_name"].map(normalize_name)
+    p_picks = pd.to_numeric(prospects.get("torvik_draft_pick"), errors="coerce")
     matched_prospect_indices = set()
+    match_for = {}  # BBRef row index → (prospect index, method, name score)
 
-    for _, drow in year_draft_college.iterrows():
-        normed = normalize_name(drow["player_name"])
-        match = best_match(normed, list(prospect_names_normed.keys()))
-        if match is None:
-            continue
-        pidx = prospect_names_normed[match]
-        if pidx in matched_prospect_indices:
-            # Already matched — skip to avoid double-assigning
-            continue
+    def _assign(didx, drow, pidx, method, score):
         matched_prospect_indices.add(pidx)
+        match_for[didx] = (pidx, method, score)
         for col in outcome_cols:
             if col in drow.index and not pd.isna(drow[col]):
                 prospects.at[pidx, col] = drow[col]
 
+    # ── Step 1: Torvik's own pick number + loose name check ──────────────────
+    for didx, drow in year_draft_college.iterrows():
+        normed = normalize_name(drow["player_name"])
+        cands = [i for i in prospects.index[p_picks == drow["pick_number"]]
+                 if i not in matched_prospect_indices]
+        scored = [(fuzz.token_sort_ratio(normed, p_names[i]), i) for i in cands]
+        # Pick already agrees, so a shared first/last name token is also enough
+        # (nicknames: "Bam" vs "Edrice" Adebayo, "Bub" vs "Carlton" Carrington)
+        scored = [s for s in scored
+                  if s[0] >= PICK_NAME_THRESHOLD or _name_tokens(normed) & _name_tokens(p_names[s[1]])]
+        if scored:
+            score, pidx = max(scored)
+            _assign(didx, drow, pidx, "torvik_pick", score)
+
+    # ── Step 2: name + college fallback ──────────────────────────────────────
+    for didx, drow in year_draft_college.iterrows():
+        if didx in match_for:
+            continue
+        normed = normalize_name(drow["player_name"])
+        scored = [
+            (fuzz.token_sort_ratio(normed, p_names[i]), i)
+            for i in prospects.index if i not in matched_prospect_indices
+        ]
+        scored = [
+            s for s in scored
+            if s[0] >= FUZZY_THRESHOLD and college_match(drow["college"], prospects.at[s[1], "team"])
+        ]
+        if scored:
+            score, pidx = max(scored)
+            _assign(didx, drow, pidx, "fallback", score)
+
+    if review is not None:
+        for didx, drow in year_draft_college.iterrows():
+            pidx, method, score = match_for.get(didx, (None, "unmatched", np.nan))
+            if method == "torvik_pick":
+                continue
+            review.append({
+                "draft_year": draft_year,
+                "pick_number": drow["pick_number"],
+                "bbref_player": drow["player_name"],
+                "bbref_college": drow["college"],
+                "status": method,
+                "torvik_player": prospects.at[pidx, "player_name"] if pidx is not None else None,
+                "torvik_team": prospects.at[pidx, "team"] if pidx is not None else None,
+                "name_score": round(score, 1) if pidx is not None else np.nan,
+            })
+
+    return prospects
+
+
+# ---------------------------------------------------------------------------
+# Final-season flag
+# ---------------------------------------------------------------------------
+
+def add_final_season_flag(
+    prospects: pd.DataFrame,
+    torvik_all: pd.DataFrame,
+    season_year: int,
+) -> pd.DataFrame:
+    """
+    is_final_season = 1 if the torvik_id has no row at all (any team, any
+    minutes) in season_year + 1, 0 if it does, NaN if season_year + 1 data
+    doesn't exist yet. Transfers keep their torvik_id, so they count as returning.
+    """
+    next_ids = torvik_all.loc[torvik_all["season_year"] == season_year + 1, "torvik_id"]
+    if next_ids.empty:
+        prospects["is_final_season"] = np.nan
+    else:
+        prospects["is_final_season"] = (~prospects["torvik_id"].isin(set(next_ids))).astype(int)
     return prospects
 
 
@@ -451,14 +579,28 @@ def run(years: list[int] | None = None, prospect_only: bool = False) -> pd.DataF
     careers = load_careers()
 
     all_years = []
+    match_review = []
     for year in sorted(years):
         print(f"\n── {year} ──")
         prospects = build_prospect_pool(torvik_all, year)
         print(f"  Torvik prospects (≥{MIN_GAMES}G, ≥{MIN_USAGE}% USG, ≥{MIN_MINS} MPG): {len(prospects)}")
+        if prospects.empty:
+            print(f"  No Torvik data for {year} — skipping.")
+            continue
 
-        prospects = attach_draft_outcomes(prospects, bbref_draft, year)
+        prospects = add_final_season_flag(prospects, torvik_all, year)
+        if prospects["is_final_season"].notna().any():
+            print(f"  Final college season (no Torvik row in {year + 1}): "
+                  f"{int(prospects['is_final_season'].sum())}")
+        else:
+            print(f"  Final-season flag unknown (no Torvik data for {year + 1})")
+
+        prospects = attach_draft_outcomes(prospects, bbref_draft, year, review=match_review)
         n_drafted = int(prospects["pick_number"].notna().sum())
-        print(f"  Matched college draft picks: {n_drafted}")
+        n_review = [r for r in match_review if r["draft_year"] == year]
+        print(f"  Matched college draft picks: {n_drafted} "
+              f"({sum(r['status'] == 'fallback' for r in n_review)} via name+college fallback, "
+              f"{sum(r['status'] == 'unmatched' for r in n_review)} college picks unmatched)")
 
         prospects = attach_combine(prospects, combine_all, year)
         n_combine = int(prospects["combine_height_no_shoes"].notna().sum()) if "combine_height_no_shoes" in prospects.columns else 0
@@ -528,6 +670,19 @@ def run(years: list[int] | None = None, prospect_only: bool = False) -> pd.DataF
     out_path = DATA_PROCESSED / "full_dataset.csv"
     combined.to_csv(out_path, index=False)
     print(f"\nFull dataset: {len(combined):,} rows × {len(combined.columns)} cols → {out_path}")
+
+    # Draft-match review: fallback matches + unmatched college picks
+    review_df = pd.DataFrame(match_review)
+    review_path = DATA_PROCESSED / "draft_match_review.csv"
+    review_df.to_csv(review_path, index=False)
+    if not review_df.empty:
+        print(f"\nDraft-match review ({len(review_df)} rows) → {review_path}")
+        with pd.option_context("display.width", 200, "display.max_rows", 500):
+            print(review_df.to_string(index=False))
+    drafted_returning = combined[(combined["drafted"] == 1) & (combined["is_final_season"] == 0)]
+    if not drafted_returning.empty:
+        print(f"\nWARNING: {len(drafted_returning)} drafted rows have a Torvik row the next season:")
+        print(drafted_returning[["player_name", "team", "draft_year_col", "pick_number"]].to_string(index=False))
 
     # Summary
     drafted = combined[combined["drafted"] == 1]

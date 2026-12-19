@@ -70,9 +70,18 @@ Output: data/raw/barttorvik_{YEAR}.csv  (one file per year)
 Usage:
     python scrapers/barttorvik.py --years 2020 2021
     python scrapers/barttorvik.py            # scrapes all configured years
+    python scrapers/barttorvik.py --from-file barttorvik_2027.json.mhtml
+
+--from-file reads a getadvstats.php response saved from a browser (the raw JSON,
+or Chrome's "Save as single file" .mhtml), writes it as that season's cache file,
+then rebuilds barttorvik_all.csv from the cache files alone (no network requests).
 """
 
 import argparse
+import email
+import html
+import json
+import re
 import sys
 import time
 from pathlib import Path
@@ -181,6 +190,79 @@ def _parse_height(val) -> float | None:
         return None
 
 
+def parse_raw(raw: list) -> pd.DataFrame:
+    """getadvstats.php rows (lists, positions per COL_MAP) → one row per player."""
+    # Build DataFrame from selected columns only
+    rows = []
+    for player in raw:
+        row = {name: player[idx] if idx < len(player) else None
+               for idx, name in COL_MAP.items()}
+        rows.append(row)
+
+    df = pd.DataFrame(rows)
+
+    # Derived columns
+    df["height_inches"] = df["height_str"].apply(_parse_height)
+    df["mins_per_game"] = (df["min_pct"] * 0.4).round(1)  # Min% × 0.4 ≈ MPG
+
+    # three_par: ratio of 3PA to total FGA (proxy for 3-point rate)
+    # We don't have total FGA directly, but can compute from ts_pct and pts_per_game
+    # Simpler: use ft_rate and three_pct to derive
+    # For now, store min_pct as is; three_par will be computed in features.py
+
+    # Numeric coercion for all stat columns
+    stat_cols = [
+        "games", "min_pct", "mins_per_game", "ortg", "usg_pct", "efg_pct",
+        "ts_pct", "orb_pct", "drb_pct", "ast_pct", "tov_pct", "ft_pct",
+        "two_pct", "three_pct", "blk_pct", "stl_pct", "ft_rate",
+        "porpag", "foul_rate", "recruit_rank", "rim_makes", "rim_attempts",
+        "rim_pct", "adj_drtg", "bpm", "obpm", "dbpm",
+        "reb_per_game", "ast_per_game", "stl_per_game", "blk_per_game",
+        "pts_per_game", "torvik_draft_pick", "height_inches",
+    ]
+    for col in stat_cols:
+        if col in df.columns:
+            df[col] = pd.to_numeric(df[col], errors="coerce")
+
+    # Drop players with no name
+    df = df[df["player_name"].notna() & (df["player_name"] != "")]
+    return df.reset_index(drop=True)
+
+
+def read_saved_page(path: Path) -> list:
+    """
+    Rows of a getadvstats.php response saved from a browser: the raw JSON, or
+    Chrome's .mhtml, which wraps it in quoted-printable HTML (team names such as
+    "Texas A&M" come back HTML-escaped, hence html.unescape).
+    """
+    text = path.read_bytes()
+    if path.suffix.lower() in (".mhtml", ".mht"):
+        msg = email.message_from_bytes(text)
+        pages = [part for part in msg.walk() if part.get_content_type() == "text/html"]
+        if len(pages) != 1:
+            raise ValueError(f"expected one HTML part in {path}, found {len(pages)}")
+        doc = pages[0].get_payload(decode=True).decode("utf-8")
+        body = re.search(r"<body[^>]*>(.*)</body>", doc, re.S)
+        if body is None:
+            raise ValueError(f"no <body> in {path}")
+        return json.loads(html.unescape(re.sub(r"<[^>]+>", "", body.group(1))).strip())
+    return json.loads(text)
+
+
+def load_saved_page(path: Path) -> int:
+    """Parse a saved response into its season's cache file; return the season."""
+    df = parse_raw(read_saved_page(path))
+    seasons = df["season_year"].dropna().unique()
+    if len(seasons) != 1:
+        raise ValueError(f"expected one season in {path}, found {sorted(seasons)}")
+    year = int(seasons[0])
+    DATA_RAW.mkdir(parents=True, exist_ok=True)
+    cache_path = DATA_RAW / f"barttorvik_{year}.csv"
+    df.to_csv(cache_path, index=False)
+    print(f"  {year}: {len(df)} players from {path.name} → {cache_path}")
+    return year
+
+
 def scrape_year(year: int) -> pd.DataFrame:
     print(f"  Fetching {year} from Barttorvik …", end=" ", flush=True)
     try:
@@ -207,40 +289,7 @@ def scrape_year(year: int) -> pd.DataFrame:
             print("no data")
             return pd.DataFrame()
 
-        # Build DataFrame from selected columns only
-        rows = []
-        for player in raw:
-            row = {name: player[idx] if idx < len(player) else None
-                   for idx, name in COL_MAP.items()}
-            rows.append(row)
-
-        df = pd.DataFrame(rows)
-
-        # Derived columns
-        df["height_inches"] = df["height_str"].apply(_parse_height)
-        df["mins_per_game"] = (df["min_pct"] * 0.4).round(1)  # Min% × 0.4 ≈ MPG
-
-        # three_par: ratio of 3PA to total FGA (proxy for 3-point rate)
-        # We don't have total FGA directly, but can compute from ts_pct and pts_per_game
-        # Simpler: use ft_rate and three_pct to derive
-        # For now, store min_pct as is; three_par will be computed in features.py
-
-        # Numeric coercion for all stat columns
-        stat_cols = [
-            "games", "min_pct", "mins_per_game", "ortg", "usg_pct", "efg_pct",
-            "ts_pct", "orb_pct", "drb_pct", "ast_pct", "tov_pct", "ft_pct",
-            "two_pct", "three_pct", "blk_pct", "stl_pct", "ft_rate",
-            "porpag", "foul_rate", "recruit_rank", "rim_makes", "rim_attempts",
-            "rim_pct", "adj_drtg", "bpm", "obpm", "dbpm",
-            "reb_per_game", "ast_per_game", "stl_per_game", "blk_per_game",
-            "pts_per_game", "torvik_draft_pick", "height_inches",
-        ]
-        for col in stat_cols:
-            if col in df.columns:
-                df[col] = pd.to_numeric(df[col], errors="coerce")
-
-        # Drop players with no name
-        df = df[df["player_name"].notna() & (df["player_name"] != "")]
+        df = parse_raw(raw)
 
         print(f"{len(df)} players")
         return df.reset_index(drop=True)
@@ -250,7 +299,8 @@ def scrape_year(year: int) -> pd.DataFrame:
         return pd.DataFrame()
 
 
-def run(years: list[int]) -> pd.DataFrame:
+def run(years: list[int], offline: bool = False) -> pd.DataFrame:
+    """Load or scrape each year, then write barttorvik_all.csv; offline=True never scrapes."""
     DATA_RAW.mkdir(parents=True, exist_ok=True)
     DATA_PROCESSED.mkdir(parents=True, exist_ok=True)
 
@@ -261,6 +311,9 @@ def run(years: list[int]) -> pd.DataFrame:
             df = pd.read_csv(cache_path)
             print(f"  {year}: loaded from cache ({len(df)} players)")
             all_dfs.append(df)
+            continue
+        if offline:
+            print(f"  {year}: no cache file — skipped (offline)")
             continue
 
         df = scrape_year(year)
@@ -282,7 +335,14 @@ def run(years: list[int]) -> pd.DataFrame:
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="Scrape Barttorvik player stats")
     parser.add_argument("--years", nargs="+", type=int)
+    parser.add_argument("--from-file", type=Path,
+                        help="Saved getadvstats.php response (.json or Chrome .mhtml) to load instead of scraping")
     args = parser.parse_args()
+    if args.from_file:
+        load_saved_page(args.from_file)
+        print(f"Rebuilding barttorvik_all.csv from cache files: {ALL_SCRAPE_YEARS[0]}–{ALL_SCRAPE_YEARS[-1]}")
+        run(ALL_SCRAPE_YEARS, offline=True)
+        sys.exit()
     years = args.years or ALL_SCRAPE_YEARS
     print(f"Scraping Barttorvik for years: {years}")
     run(years)

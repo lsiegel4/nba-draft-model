@@ -13,6 +13,11 @@ a below-replacement career is worth no less than none: the target is clipped at 
 That also makes exp_vorp the expected relevance of the headline metric, which
 scores career VORP clipped at 0.
 
+With --z the value-if-made target is value_z (a composite of VORP, shrunk WS/48,
+shrunk BPM and minutes per season, zeroed at replacement level; see nba_metrics.py),
+also clipped at 0. P(made NBA) is unchanged. The headline metric still scores
+career VORP; NDCG@60 vs value_z is printed alongside it.
+
 Market-blind: no draft-position labels and no market features (has_combine).
 Graded with the same forward CV, ranking_metrics and headline metric (NDCG@60
 vs career VORP) as the modes in models.py, so the numbers compare directly.
@@ -21,6 +26,7 @@ Usage:
     python src/hurdle.py              # CV + holdout (EVAL_YEARS), predict PROSPECT_YEAR
     python src/hurdle.py --year 2025
     python src/hurdle.py --seeds 1    # single model instead of the 5-seed average
+    python src/hurdle.py --z          # value if made = value_z (outputs suffixed _z)
 """
 
 import argparse
@@ -50,12 +56,14 @@ from src.models import (
     final_season_mask,
     print_metrics,
     ranking_metrics,
+    value_target,
 )
 
 # Career NBA minutes needed to count as "made the NBA" (a real role, not a cameo)
 HURDLE_MIN_MINUTES = 500
 
-# Value-if-made target, clipped at 0 in train_hurdle (matches the headline metric's relevance)
+# Default value-if-made target (--z swaps in value_z), clipped at 0 in train_hurdle
+# (matches the headline metric's relevance)
 VALUE_TARGET = "vorp_per_season"
 
 # Same trees as the tier classifier, but one yes/no output. No class weights:
@@ -70,7 +78,13 @@ def made_nba(df: pd.DataFrame) -> np.ndarray:
     return (minutes >= HURDLE_MIN_MINUTES).astype(int).to_numpy()
 
 
-def train_hurdle(pool: pd.DataFrame, features: list[str], n_seeds: int = DEFAULT_SEEDS):
+def value_cols(z: bool = False) -> tuple[str, str]:
+    """Board column names for (value if made, expected value): VORP units, or value_z units with --z."""
+    return ("proj_value_z_if_nba", "exp_value_z") if z else ("proj_vorp_if_nba", "exp_vorp")
+
+
+def train_hurdle(pool: pd.DataFrame, features: list[str], n_seeds: int = DEFAULT_SEEDS,
+                 target: str = VALUE_TARGET):
     """Fit both parts on the pool's final-season rows: (P(made NBA) classifier, value regressor)."""
     y = made_nba(pool)
     classifier = _fit_seeds(xgb.XGBClassifier, NBA_CLASSIFIER_PARAMS, pool[features], y, None, n_seeds)
@@ -79,12 +93,12 @@ def train_hurdle(pool: pd.DataFrame, features: list[str], n_seeds: int = DEFAULT
     # Down-weight the two most recent classes (careers still short), as train_value_regressor does
     weight = np.where(made["draft_year_col"] >= made["draft_year_col"].max() - 1, 0.5, 1.0)
     regressor = _fit_seeds(xgb.XGBRegressor, REGRESSOR_PARAMS, made[features],
-                           made[VALUE_TARGET].clip(lower=0).to_numpy(), weight, n_seeds)
+                           made[target].clip(lower=0).to_numpy(), weight, n_seeds)
     return classifier, regressor
 
 
 def hurdle_score(p_nba, proj_value) -> np.ndarray:
-    """The number a hurdle board is sorted by: expected career VORP per season."""
+    """The number a hurdle board is sorted by: P(made NBA) × value if made."""
     return np.asarray(p_nba, dtype=float) * np.asarray(proj_value, dtype=float)
 
 
@@ -140,10 +154,11 @@ def shap_plot(model, X: pd.DataFrame, save_path: Path, max_display: int = 20) ->
 
 
 def hurdle_cv(pool: pd.DataFrame, features: list[str], years: list[int],
-              n_seeds: int = DEFAULT_SEEDS, verbose: bool = True) -> dict:
+              n_seeds: int = DEFAULT_SEEDS, verbose: bool = True,
+              target: str = VALUE_TARGET) -> dict:
     """
     Forward-chaining CV, as forward_chain_cv: for each test year, fit both parts
-    on earlier years only and grade the test year's exp_vorp board.
+    on earlier years only and grade the test year's expected-value board.
     """
     per_year = []
     for test_year in years:
@@ -151,14 +166,14 @@ def hurdle_cv(pool: pd.DataFrame, features: list[str], years: list[int],
         test = pool[pool["draft_year_col"] == test_year]
         if test.empty:
             continue
-        classifier, regressor = train_hurdle(train, features, n_seeds)
+        classifier, regressor = train_hurdle(train, features, n_seeds, target)
         p_nba, _, score = predict_hurdle(classifier, regressor, test[features])
         m = _class_metrics(test, p_nba, score)
         m["year"] = test_year
         per_year.append(m)
         if verbose:
             print(f"  {test_year}: n={m['n_test']}, made={m['n_made']} | "
-                  f"NDCG@60(value)={m['ndcg60_value']:.3f} NBA AUC={m.get('nba_auc', float('nan')):.3f} "
+                  f"NDCG@60(value)={m['ndcg60_value']:.3f} (z)={m['ndcg60_z']:.3f} NBA AUC={m.get('nba_auc', float('nan')):.3f} "
                   f"mean P={m['mean_p_nba']:.3f} vs {m['made_rate']:.3f} | "
                   f"draft AUC={m.get('draft_auc', float('nan')):.3f} NDCG@60(pick)={m['ndcg60']:.3f}")
     per_year = pd.DataFrame(per_year)
@@ -185,7 +200,7 @@ def _score_class(df_year: pd.DataFrame, classifier, regressor, feature_names: li
 
 
 def hurdle_holdout(df: pd.DataFrame, classifier, regressor, feature_names: list[str],
-                   eval_years: list[int], size_models: dict) -> dict:
+                   eval_years: list[int], size_models: dict, z: bool = False) -> dict:
     """Out-of-sample check on EVAL_YEARS (careers still short: value metrics are immature)."""
     per_year = []
     for year in eval_years:
@@ -200,12 +215,13 @@ def hurdle_holdout(df: pd.DataFrame, classifier, regressor, feature_names: list[
         per_year.append(m)
 
         sheet = df_year[["player_name", "team", "conference", "role", "bpm", "pts_per_game",
-                         "ts_pct", "pick_number", "career_mp", "vorp_per_season"]].copy()
-        sheet["p_nba"], sheet["proj_vorp_if_nba"], sheet["exp_vorp"] = p_nba, proj, score
-        sheet = sheet.sort_values("exp_vorp", ascending=False).reset_index(drop=True).round(3)
+                         "ts_pct", "pick_number", "career_mp", "vorp_per_season", "value_z"]].copy()
+        proj_col, exp_col = value_cols(z)
+        sheet["p_nba"], sheet[proj_col], sheet[exp_col] = p_nba, proj, score
+        sheet = sheet.sort_values(exp_col, ascending=False).reset_index(drop=True).round(3)
         sheet.index = sheet.index + 1
         sheet.index.name = "model_rank"
-        sheet.to_csv(DATA_FEATURES / f"holdout_{year}_hurdle.csv")
+        sheet.to_csv(DATA_FEATURES / f"holdout_{year}_hurdle{'_z' if z else ''}.csv")
         print(f"  {year}: n={m['n_test']}, made={m['n_made']} | NDCG@60(value)={m['ndcg60_value']:.3f} "
               f"NBA AUC={m.get('nba_auc', float('nan')):.3f} draft AUC={m.get('draft_auc', float('nan')):.3f}")
     per_year = pd.DataFrame(per_year)
@@ -215,23 +231,27 @@ def hurdle_holdout(df: pd.DataFrame, classifier, regressor, feature_names: list[
 
 
 def predict_hurdle_class(df_year: pd.DataFrame, classifier, regressor, feature_names: list[str],
-                         size_models: dict) -> pd.DataFrame:
-    """Ranked hurdle board for one draft class (sorted by exp_vorp)."""
+                         size_models: dict, z: bool = False) -> pd.DataFrame:
+    """Ranked hurdle board for one draft class (sorted by expected value)."""
     df_year, p_nba, proj, score = _score_class(df_year, classifier, regressor, feature_names, size_models)
     board = df_year[["player_name", "team", "conference", "role", "pts_per_game", "reb_per_game",
                      "ast_per_game", "bpm", "ts_pct", "usg_pct"]].copy()
-    board["p_nba"], board["proj_vorp_if_nba"], board["exp_vorp"] = p_nba, proj, score
-    board = board.sort_values("exp_vorp", ascending=False).reset_index(drop=True).round(3)
+    proj_col, exp_col = value_cols(z)
+    board["p_nba"], board[proj_col], board[exp_col] = p_nba, proj, score
+    board = board.sort_values(exp_col, ascending=False).reset_index(drop=True).round(3)
     board.index = board.index + 1
     board.index.name = "rank"
     return board
 
 
-def run(predict_year: int | None = None, n_seeds: int = DEFAULT_SEEDS):
+def run(predict_year: int | None = None, n_seeds: int = DEFAULT_SEEDS, z: bool = False):
     DATA_FEATURES.mkdir(parents=True, exist_ok=True)
     pred_yr = predict_year or PROSPECT_YEAR
     suffix = f"_seeds{n_seeds}" if n_seeds != DEFAULT_SEEDS else ""
-    print(f"── HURDLE MODEL: P(≥{HURDLE_MIN_MINUTES} NBA minutes) × career VORP/season if made "
+    target, _, value_suffix = value_target(z=z)  # ("vorp_per_season", …, "") or ("value_z", …, "_z")
+    proj_col, exp_col = value_cols(z)
+    print(f"── HURDLE MODEL: P(≥{HURDLE_MIN_MINUTES} NBA minutes) × "
+          f"{'value_z' if z else 'career VORP/season'} if made "
           f"({n_seeds} seed{'s' if n_seeds > 1 else ''} per fit) ──\n")
 
     print("Loading full dataset …")
@@ -251,7 +271,7 @@ def run(predict_year: int | None = None, n_seeds: int = DEFAULT_SEEDS):
 
     cv_years = [y for y in TRAIN_YEARS if y >= 2012]  # same years as models.py
     print(f"\n── Forward-chaining CV ({cv_years[0]}–{cv_years[-1]}, train on earlier years only) ──")
-    cv_results = hurdle_cv(pool, features, cv_years, n_seeds)
+    cv_results = hurdle_cv(pool, features, cv_years, n_seeds, target=target)
     print("\n── CV Summary (final-season population, mean of per-year metrics) ──")
     print_metrics(cv_results, indent="")
     print_calibration(cv_results, indent="")
@@ -259,10 +279,10 @@ def run(predict_year: int | None = None, n_seeds: int = DEFAULT_SEEDS):
     # NBA outcomes are immature after TRAIN_YEARS, so (as in hybrid mode) the
     # TRAIN_YEARS model is used for both the holdout and the prediction year
     print(f"\n── Training on {TRAIN_YEARS[0]}–{TRAIN_YEARS[-1]} ──")
-    classifier, regressor = train_hurdle(pool, features, n_seeds)
+    classifier, regressor = train_hurdle(pool, features, n_seeds, target)
 
     print(f"\n── Holdout Evaluation on {EVAL_YEARS} ──")
-    holdout = hurdle_holdout(df, classifier, regressor, feature_names, EVAL_YEARS, size_models)
+    holdout = hurdle_holdout(df, classifier, regressor, feature_names, EVAL_YEARS, size_models, z)
     print("\nHoldout Summary:")
     print_metrics(holdout)
     print_calibration(holdout)
@@ -271,7 +291,7 @@ def run(predict_year: int | None = None, n_seeds: int = DEFAULT_SEEDS):
     model_dir.mkdir(exist_ok=True)
     with open(model_dir / f"nba_classifier{suffix}.pkl", "wb") as f:
         pickle.dump(classifier, f)
-    with open(model_dir / f"value_regressor_hurdle{suffix}.pkl", "wb") as f:
+    with open(model_dir / f"value_regressor_hurdle{value_suffix}{suffix}.pkl", "wb") as f:
         pickle.dump(regressor, f)
     print(f"Models saved → {model_dir}/")
 
@@ -286,13 +306,13 @@ def run(predict_year: int | None = None, n_seeds: int = DEFAULT_SEEDS):
     if df_prospect.empty:
         print(f"  No data for {pred_yr} — run pipeline with that year first.")
         return cv_results
-    board = predict_hurdle_class(df_prospect, classifier, regressor, feature_names, size_models)
-    out_path = DATA_FEATURES / f"rankings_{pred_yr}_hurdle{suffix}.csv"
+    board = predict_hurdle_class(df_prospect, classifier, regressor, feature_names, size_models, z)
+    out_path = DATA_FEATURES / f"rankings_{pred_yr}_hurdle{value_suffix}{suffix}.csv"
     board.to_csv(out_path)
     print(f"Saved {len(board)} player rankings → {out_path}")
-    print("\nTop 30 (sorted by exp_vorp):")
+    print(f"\nTop 30 (sorted by {exp_col}):")
     print(board.head(30)[["player_name", "team", "role", "bpm", "ts_pct",
-                          "p_nba", "proj_vorp_if_nba", "exp_vorp"]].to_string())
+                          "p_nba", proj_col, exp_col]].to_string())
     return cv_results
 
 
@@ -302,5 +322,7 @@ if __name__ == "__main__":
                         help="Draft year to predict (default: PROSPECT_YEAR in config)")
     parser.add_argument("--seeds", type=int, default=DEFAULT_SEEDS,
                         help=f"Average this many XGBoost seeds per model (default {DEFAULT_SEEDS}; 1 = single model)")
+    parser.add_argument("--z", action="store_true",
+                        help="Value if made = value_z composite instead of career VORP/season")
     args = parser.parse_args()
-    run(predict_year=args.year, n_seeds=args.seeds)
+    run(predict_year=args.year, n_seeds=args.seeds, z=args.z)

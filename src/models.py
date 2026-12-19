@@ -92,7 +92,7 @@ DEFAULT_SEEDS = 5
 BLEND_TIER_WEIGHT = 0.75
 
 # NBA outcome columns used to grade boards (headline: career VORP per season)
-OUTCOME_COLS = ["vorp_per_season", "peak_vorp_3yr", "peak_vorp_1yr"]
+OUTCOME_COLS = ["vorp_per_season", "peak_vorp_3yr", "peak_vorp_1yr", "value_z"]
 
 
 class SeedEnsemble:
@@ -172,6 +172,7 @@ def ranking_metrics(
       ndcg60_value  — NDCG@60, relevance = career VORP per season (≥ 0; 0 if no NBA
                       career). HEADLINE: undrafted NBA players count, market-blind.
       ndcg60_peak   — NDCG@60, relevance = peak 3-yr VORP (else 1-yr, else career)
+      ndcg60_z      — NDCG@60, relevance = value_z composite (0 = replacement level; clipped at 0)
       draft_auc     — AUC of score for drafted vs. undrafted
       lottery_auc   — AUC of p_lottery for pick ≤ 14
       spearman_pick — Spearman(score, pick) among drafted (sign flipped: higher = better)
@@ -207,7 +208,8 @@ def ranking_metrics(
         peak = (pd.to_numeric(outcomes["peak_vorp_3yr"], errors="coerce")
                 .fillna(pd.to_numeric(outcomes["peak_vorp_1yr"], errors="coerce"))
                 .fillna(career))
-        for key, val in (("ndcg60_value", career), ("ndcg60_peak", peak)):
+        composite = pd.to_numeric(outcomes["value_z"], errors="coerce")
+        for key, val in (("ndcg60_value", career), ("ndcg60_peak", peak), ("ndcg60_z", composite)):
             rel_v = val.fillna(0).clip(lower=0).to_numpy()
             out[key] = ndcg_score(rel_v[None, :], tier_score[None, :], k=60)
     return out
@@ -366,6 +368,7 @@ def print_metrics(m: dict, indent: str = "  ") -> None:
     """Print the averaged ranking metrics from forward_chain_cv / evaluate_holdout."""
     print(f"{indent}NDCG@60 (rel = career VORP):   {m.get('ndcg60_value', float('nan')):.3f}   ← headline")
     print(f"{indent}NDCG@60 (rel = peak VORP):     {m.get('ndcg60_peak', float('nan')):.3f}")
+    print(f"{indent}NDCG@60 (rel = value_z):       {m.get('ndcg60_z', float('nan')):.3f}")
     print(f"{indent}Draft AUC (board score):       {m.get('draft_auc', float('nan')):.3f}")
     if "lottery_auc" in m:
         print(f"{indent}Lottery AUC (p_lottery):       {m['lottery_auc']:.3f}")
@@ -453,6 +456,17 @@ def board_score(tier_score, proj_value, blend: bool) -> np.ndarray:
             + (1 - BLEND_TIER_WEIGHT) * _minmax(proj_value)).to_numpy()
 
 
+def value_target(peak: bool = False, z: bool = False) -> tuple[str, str, str]:
+    """(training target, projected-value column, file suffix) for the value regressor."""
+    if peak and z:
+        raise ValueError("choose one value target: --peak or --z")
+    if z:
+        return "value_z", "proj_value_z", "_z"
+    if peak:
+        return "peak_vorp_3yr", "proj_peak_vorp", "_peak"
+    return "vorp_per_season", "proj_vorp_per_season", ""
+
+
 def predict_draft_class(
     df_year: pd.DataFrame,
     tier_model: xgb.XGBClassifier,
@@ -461,13 +475,15 @@ def predict_draft_class(
     blend: bool = False,
     peak: bool = False,
     size_models: dict | None = None,
+    z: bool = False,
 ) -> pd.DataFrame:
     """
     Apply both models to a draft class (one row per prospect).
     Returns a ranked DataFrame with probabilities and projected value.
 
     If blend=True, ranks by blend_score (board_score: BLEND_TIER_WEIGHT tier, rest value).
-    If peak=True, the value column is proj_peak_vorp (trained on peak_vorp_3yr).
+    If peak=True, the value column is proj_peak_vorp (trained on peak_vorp_3yr);
+    if z=True, proj_value_z (trained on the value_z composite).
 
     Only final-season rows are ranked when is_final_season is known for the
     class; otherwise every row is ranked (board reads "if he declared").
@@ -504,7 +520,7 @@ def predict_draft_class(
         3 * tier_probs[:, 3]
     ).round(3)
 
-    vorp_col = "proj_peak_vorp" if peak else "proj_vorp_per_season"
+    vorp_col = value_target(peak, z)[1]
     results[vorp_col] = proj_vorp.round(3)
 
     if blend:
@@ -696,12 +712,13 @@ def _prepare(df_part: pd.DataFrame, size_models: dict) -> tuple[pd.DataFrame, li
 
 
 def run(predict_year: int | None = None, hybrid: bool = False, blend: bool = False, peak: bool = False,
-        n_seeds: int = DEFAULT_SEEDS):
+        n_seeds: int = DEFAULT_SEEDS, z: bool = False):
     DATA_FEATURES.mkdir(parents=True, exist_ok=True)
 
     label_col = "hybrid_tier" if hybrid else "pick_tier"
     seeds_suffix = f"_seeds{n_seeds}" if n_seeds != DEFAULT_SEEDS else ""
-    rankings_suffix = ("_hybrid" if hybrid else "") + ("_blend" if blend else "") + ("_peak" if peak else "") + seeds_suffix
+    vorp_target, vorp_col, value_suffix = value_target(peak, z)
+    rankings_suffix = ("_hybrid" if hybrid else "") + ("_blend" if blend else "") + value_suffix + seeds_suffix
     if n_seeds > 1:
         base = CLASSIFIER_PARAMS["seed"]
         print(f"── SEED AVERAGING: {n_seeds} models per fit (seeds {base}–{base + n_seeds - 1}) ──\n")
@@ -749,7 +766,6 @@ def run(predict_year: int | None = None, hybrid: bool = False, blend: bool = Fal
     # ── Forward-chaining CV ───────────────────────────────────────────────────
     cv_years = [y for y in TRAIN_YEARS if y >= 2012]  # ≥4 earlier years to train on
     print(f"\n── Forward-chaining CV ({cv_years[0]}–{cv_years[-1]}, train on earlier years only) ──")
-    vorp_target = "peak_vorp_3yr" if peak else "vorp_per_season"
     print(f"  Grading each board by its sort column: {'blend_score' if blend else 'tier_score'}")
     cv_results = forward_chain_cv(pool, tier_features, cv_years,
                                   label_col=label_col, verbose=True, n_seeds=n_seeds,
@@ -800,7 +816,7 @@ def run(predict_year: int | None = None, hybrid: bool = False, blend: bool = Fal
     classifier_path = model_dir / f"tier_classifier{rankings_suffix}.pkl"
     with open(classifier_path, "wb") as f:
         pickle.dump(tier_model, f)
-    value_regressor_name = f"value_regressor{'_peak' if peak else ''}{seeds_suffix}.pkl"
+    value_regressor_name = f"value_regressor{value_suffix}{seeds_suffix}.pkl"
     with open(model_dir / value_regressor_name, "wb") as f:
         pickle.dump(value_model, f)
     pd.Series(feature_names).to_csv(model_dir / "feature_names.csv", index=False)
@@ -826,13 +842,12 @@ def run(predict_year: int | None = None, hybrid: bool = False, blend: bool = Fal
         return tier_model, value_model, cv_results
 
     rankings = predict_draft_class(df_prospect, tier_model, value_model, feature_names, blend=blend, peak=peak,
-                                   size_models=size_models)
+                                   size_models=size_models, z=z)
     out_path = DATA_FEATURES / f"rankings_{pred_yr}{rankings_suffix}.csv"
     rankings.to_csv(out_path)
     print(f"Saved {len(rankings)} player rankings → {out_path}")
     rank_col = "blend_score" if blend else "tier_score"
     print(f"\nTop 30 (sorted by {rank_col}):")
-    vorp_col = "proj_peak_vorp" if peak else "proj_vorp_per_season"
     display_cols = ["player_name", "team", "role", "bpm", "ts_pct",
                     "p_lottery", "p_late_1st", "p_2nd_round", "draft_prob",
                     "tier_score", vorp_col]
@@ -855,6 +870,8 @@ if __name__ == "__main__":
                         help="Rank by blend_score = BLEND_TIER_WEIGHT*norm(tier_score) + rest*norm(proj_vorp)")
     parser.add_argument("--peak", action="store_true",
                         help="Train value regressor on peak_vorp_3yr instead of career avg vorp_per_season")
+    parser.add_argument("--z", action="store_true",
+                        help="Train value regressor on the value_z composite (z-scored VORP, WS/48, BPM, minutes)")
     parser.add_argument("--seeds", type=int, default=DEFAULT_SEEDS,
                         help=f"Average this many XGBoost seeds per model (default {DEFAULT_SEEDS}; 1 = single model)")
     parser.add_argument("--year", type=int, default=None,
@@ -868,7 +885,7 @@ if __name__ == "__main__":
         classifier_path = model_dir / f"tier_classifier{suffix}.pkl"
         with open(classifier_path, "rb") as f:
             tier_model = pickle.load(f)
-        value_regressor_name = "value_regressor_peak.pkl" if args.peak else "value_regressor.pkl"
+        value_regressor_name = f"value_regressor{value_target(args.peak, args.z)[2]}.pkl"
         with open(model_dir / value_regressor_name, "rb") as f:
             value_model = pickle.load(f)
         feature_names = pd.read_csv(model_dir / "feature_names.csv").iloc[:, 0].tolist()
@@ -885,7 +902,8 @@ if __name__ == "__main__":
             yr = args.year or PROSPECT_YEAR
             df_yr = df[df["draft_year_col"] == yr].copy()
             rankings = predict_draft_class(df_yr, tier_model, value_model, feature_names, blend=args.blend,
-                                           peak=args.peak, size_models=size_models)
+                                           peak=args.peak, size_models=size_models, z=args.z)
             print(rankings.head(50).to_string())
     else:
-        run(predict_year=args.year, hybrid=args.hybrid, blend=args.blend, peak=args.peak, n_seeds=args.seeds)
+        run(predict_year=args.year, hybrid=args.hybrid, blend=args.blend, peak=args.peak, n_seeds=args.seeds,
+            z=args.z)

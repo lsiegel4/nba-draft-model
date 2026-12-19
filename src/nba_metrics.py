@@ -72,6 +72,14 @@ LISTED_POSITION = {"G": 1.5, "G-F": 2.5, "F-G": 2.5, "F": 3.5, "F-C": 4.5, "C-F"
 # Peak metrics use only seasons with at least this many games (filters injury-shortened stubs)
 MIN_GAMES_SEASON = 20
 
+# Composite value label (value_z): equal-weight average of four z-scored career
+# measures, shifted so a replacement-level player scores 0. Rate stats are shrunk
+# toward replacement level by career minutes, so short careers can't post extreme rates.
+SHRINK_MINUTES = 1500.0                      # prior strength (minutes) for WS/48 and BPM
+REPLACEMENT = {"ws48": 0.04, "bpm": -2.0}    # replacement-level priors
+Z_REFERENCE_MIN_MP = 500                     # z-scale reference: players with ≥ this many career minutes
+REPLACEMENT_MP_PER_SEASON = 500.0            # minutes/season of the replacement-level anchor
+
 
 # ─────────────────────────────────────────────────────────────────────────────
 # Loading
@@ -351,6 +359,35 @@ def career_metrics(seasons: pd.DataFrame) -> pd.DataFrame:
     return out.reset_index()
 
 
+def value_components(careers: pd.DataFrame) -> pd.DataFrame:
+    """The four career measures behind value_z."""
+    mp, k = careers["career_mp"], SHRINK_MINUTES
+    return pd.DataFrame({
+        "vorp_per_season": careers["vorp_per_season"],
+        "ws48_shrunk": (48 * careers["career_ws"] + REPLACEMENT["ws48"] * k) / (mp + k),
+        "bpm_shrunk": (careers["career_bpm"] * mp + REPLACEMENT["bpm"] * k) / (mp + k),
+        "mp_per_season": mp / careers["nba_seasons"],
+    }, index=careers.index)
+
+
+def add_value_z(careers: pd.DataFrame) -> pd.DataFrame:
+    """
+    value_z = mean of the four components' z-scores, minus the same score for a
+    replacement-level player (VORP 0, WS/48 0.04, BPM −2, 500 min/season), so
+    0 = replacement level and negative = below it. The z-scale (each component's
+    mean and SD) comes from every NBA player with ≥ Z_REFERENCE_MIN_MP career
+    minutes, of any origin, so it describes the league rather than one sample.
+    """
+    comp = value_components(careers)
+    ref = comp[careers["career_mp"] >= Z_REFERENCE_MIN_MP]
+    mu, sd = ref.mean(), ref.std()
+    anchor = pd.DataFrame([{"vorp_per_season": 0.0, "ws48_shrunk": REPLACEMENT["ws48"],
+                            "bpm_shrunk": REPLACEMENT["bpm"], "mp_per_season": REPLACEMENT_MP_PER_SEASON}])
+    z_anchor = ((anchor - mu) / sd).mean(axis=1).iloc[0]
+    careers["value_z"] = ((comp - mu) / sd).mean(axis=1) - z_anchor
+    return careers
+
+
 def _attach_bio(careers: pd.DataFrame) -> pd.DataFrame:
     """College / draft info from NBA.com PlayerIndex and DraftHistory."""
     idx_path, draft_path = DATA_RAW / "nba_player_index.csv", DATA_RAW / "nba_draft_history.csv"
@@ -388,7 +425,7 @@ def run(seasons: list[int] | None = None) -> tuple[pd.DataFrame, pd.DataFrame]:
         frames.append(df)
         print(f"  {season_end}: {len(df):,} players")
     player_seasons = pd.concat(frames, ignore_index=True)
-    careers = _attach_bio(career_metrics(player_seasons))
+    careers = _attach_bio(add_value_z(career_metrics(player_seasons)))
 
     DATA_PROCESSED.mkdir(parents=True, exist_ok=True)
     player_seasons.round(4).to_csv(DATA_PROCESSED / "nba_player_seasons.csv", index=False)

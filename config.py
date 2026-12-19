@@ -41,10 +41,9 @@ POWER_CONF_TORVIK = {
 }
 
 # ── Scraping settings ────────────────────────────────────────────────────────
-BBREF_DELAY_SECONDS = 3.5         # stay well under 20 req/min limit
-BBREF_CAREER_DELAY_SECONDS = 10.0  # bulk player-page scrape — well inside rate limit
 TORVIK_DELAY_SECONDS = 1.5
 COMBINE_DELAY_SECONDS = 1.0
+NBA_STATS_DELAY_SECONDS = 2.0     # stats.nba.com game logs / draft history (scrapers/nba_stats.py)
 
 # ── Model settings ───────────────────────────────────────────────────────────
 RANDOM_STATE = 42

@@ -1,13 +1,14 @@
 """
-Data pipeline: merges BBRef draft labels, Barttorvik college stats, and
-NBA combine measurables into a single model-ready dataset.
+Data pipeline: merges NBA.com draft picks and career outcomes, Barttorvik college
+stats, and NBA combine measurables into a single model-ready dataset.
 
 Output: data/processed/full_dataset.csv
   - One row per player per draft year (both drafted and undrafted)
   - All college production features from final college season
   - Year-over-year trend features (delta from prior season)
   - Combine measurables where available (NaN otherwise)
-  - NBA career outcome labels (NaN for undrafted/current prospects)
+  - NBA career outcome labels from NBA.com box scores (src/nba_metrics.py), for
+    drafted players and for undrafted players who reached the NBA; NaN otherwise
 
 Usage:
     python src/pipeline.py
@@ -28,6 +29,7 @@ sys.path.insert(0, str(Path(__file__).parents[1]))
 from config import (
     DATA_FEATURES,
     DATA_PROCESSED,
+    DATA_RAW,
     LOTTERY_MAX,
     POWER_CONF_TORVIK,
     TRAIN_YEARS,
@@ -42,7 +44,7 @@ MIN_MINS = 10.0    # minimum minutes per game (filters garbage-time high-usage p
 FUZZY_THRESHOLD = 82   # name-match threshold (0–100), name+college fallback
 PICK_NAME_THRESHOLD = 70  # looser name check when Torvik's own pick number agrees
 
-# BBRef college abbreviations → Torvik team name (both after normalize_college)
+# College abbreviations → Torvik team name (both after normalize_college)
 COLLEGE_ALIASES = {
     "unc": "north carolina",
     "uconn": "connecticut",
@@ -52,6 +54,32 @@ COLLEGE_ALIASES = {
     "central florida": "ucf",
     "texas el paso": "utep",
     "iupui": "iu indy",
+}
+# NBA.com college spellings → Torvik (both after normalize_college)
+NBA_COLLEGE_ALIASES = {
+    "louisiana st": "lsu", "southern california": "usc", "north carolina st": "nc st",
+    "brigham young": "byu", "southern methodist": "smu", "texas christian": "tcu",
+    "st marys": "saint marys", "st marys college": "saint marys", "st marys ca": "saint marys",
+    "st josephs pa": "saint josephs", "st louis": "saint louis",
+    "st johns ny": "st johns", "st johns n y": "st johns",
+    "california santa barbara": "uc santa barbara", "cal santa barbara": "uc santa barbara",
+    "california san diego": "uc san diego", "cal davis": "uc davis",
+    "california st fullerton": "cal st fullerton",
+    "se missouri": "southeast missouri st", "south carolina upstate": "usc upstate",
+    "loyola il": "loyola chicago", "tennessee chattanooga": "chattanooga",
+    "texas san antonio": "utsa", "indiana purdue fort wayne": "purdue fort wayne",
+    "cal poly obispo": "cal poly", "arkansas little rock": "little rock",
+    "alabama birmingham": "uab", "virginia military institute": "vmi",
+    "va commonwealth": "vcu", "virginia commonwealth": "vcu",
+    "louisiana lafayette": "louisiana", "wisc green bay": "green bay", "miami": "miami fl",
+    "california los angeles": "ucla", "nevada las vegas": "unlv", "nevada reno": "nevada",
+    "loyola maryland": "loyola md", "texas arlington": "ut arlington",
+    "wisconsin green bay": "green bay", "wisconsin milwaukee": "milwaukee",
+}
+# NBA.com draft-history organization errors, by PERSON_ID → college as Torvik has it
+NBA_DRAFT_COLLEGE_FIXES = {
+    1627770: "Oakland",      # Kay Felder (2016 #54): ORGANIZATION_TYPE listed as "High School"
+    1642284: "Connecticut",  # Alex Karaban (2026 #29): ORGANIZATION listed as "Houston"
 }
 # Tokens ignored when comparing college token sets ("Cal State Long Beach", "UW-Milwaukee")
 COLLEGE_NOISE_TOKENS = {"cal", "uw", "at", "of", "the"}
@@ -66,6 +94,16 @@ COMBINE_ALIASES = {
     "nate ament": "nathaniel ament",
 }
 
+# NBA career outcome labels, from data/processed/nba_careers.csv (src/nba_metrics.py)
+NBA_LABEL_COLS = [
+    "career_vorp", "vorp_per_season", "peak_vorp_1yr", "peak_vorp_3yr",
+    "career_ws", "career_ws48", "career_bpm", "nba_seasons", "nba_games",
+]
+# Undrafted players are linked if their first NBA season starts within this many
+# seasons of their final college season (G League / overseas detours: Javonte Green 5,
+# Kaiser Gates 6)
+UNDRAFTED_DEBUT_WINDOW = 6
+
 # Trend features: stats for which we compute YoY deltas
 TREND_STATS = [
     "bpm", "ts_pct", "usg_pct", "three_pct", "pts_per_game",
@@ -77,8 +115,8 @@ TREND_STATS = [
 # Loaders
 # ---------------------------------------------------------------------------
 
-def _fix_bbref_name(name):
-    """Repair UTF-8-read-as-Latin-1 mojibake ("DÃ«min" → "Dëmin") and fold accents to ASCII."""
+def _fold_name(name):
+    """Fold accents to ASCII ("Jokić" → "Jokic"), repairing UTF-8-read-as-Latin-1 mojibake first."""
     if not isinstance(name, str):
         return name
     try:
@@ -89,13 +127,22 @@ def _fix_bbref_name(name):
     return "".join(c for c in name if not unicodedata.combining(c)).strip()
 
 
-def load_bbref_draft() -> pd.DataFrame:
-    path = DATA_PROCESSED / "bbref_draft_all.csv"
+def load_nba_draft() -> pd.DataFrame:
+    """NBA.com draft history (scrapers/nba_stats.py), one row per pick. `college` is
+    NaN for picks that didn't come from a college (international clubs, high school)."""
+    path = DATA_RAW / "nba_draft_history.csv"
     if not path.exists():
-        raise FileNotFoundError(f"BBRef draft file not found: {path}")
-    df = pd.read_csv(path)
-    df["player_name"] = df["player_name"].map(_fix_bbref_name)
-    return df
+        raise FileNotFoundError(f"NBA.com draft history not found: {path} (run scrapers/nba_stats.py)")
+    df = pd.read_csv(path).rename(columns={
+        "PERSON_ID": "nba_player_id", "PLAYER_NAME": "player_name", "SEASON": "draft_year",
+        "OVERALL_PICK": "pick_number", "ROUND_NUMBER": "round", "ORGANIZATION": "college",
+    })
+    df["player_name"] = df["player_name"].map(_fold_name)
+    fix = df["nba_player_id"].isin(NBA_DRAFT_COLLEGE_FIXES.keys())
+    df.loc[fix, "college"] = df.loc[fix, "nba_player_id"].map(NBA_DRAFT_COLLEGE_FIXES)
+    df.loc[fix, "ORGANIZATION_TYPE"] = "College/University"
+    df.loc[df["ORGANIZATION_TYPE"] != "College/University", "college"] = np.nan
+    return df[["draft_year", "pick_number", "round", "player_name", "college", "nba_player_id"]]
 
 
 def load_barttorvik() -> pd.DataFrame:
@@ -121,11 +168,14 @@ def load_team_ratings() -> pd.DataFrame:
     return pd.read_csv(path)
 
 
-def load_careers() -> pd.DataFrame:
-    path = DATA_PROCESSED / "bbref_careers_all.csv"
+def load_nba_careers() -> pd.DataFrame:
+    """NBA.com careers and labels for every player with an NBA game (src/nba_metrics.py)."""
+    path = DATA_PROCESSED / "nba_careers.csv"
     if not path.exists():
-        return pd.DataFrame()
-    return pd.read_csv(path)
+        raise FileNotFoundError(f"NBA careers not found: {path} (run src/nba_metrics.py)")
+    df = pd.read_csv(path)
+    df["player_name"] = df["player_name"].map(_fold_name)
+    return df
 
 
 # ---------------------------------------------------------------------------
@@ -227,7 +277,7 @@ def build_prospect_pool(torvik: pd.DataFrame, draft_year: int) -> pd.DataFrame:
 # ---------------------------------------------------------------------------
 
 def normalize_college(name: str) -> str:
-    """Normalize a BBRef college / Torvik team string for comparison."""
+    """Normalize an NBA.com college / Torvik team string for comparison."""
     if not isinstance(name, str):
         return ""
     s = name.lower()
@@ -240,15 +290,15 @@ def normalize_college(name: str) -> str:
     return COLLEGE_ALIASES.get(s, s)
 
 
-def college_match(bbref_college: str, torvik_team: str) -> bool:
+def college_match(nba_college: str, torvik_team: str) -> bool:
     """
-    True if a BBRef college string and a Torvik team name are the same school.
+    True if an NBA.com college string and a Torvik team name are the same school.
     Exact match after normalization/aliases, a near-identical string (typos), or
     identical token sets once noise tokens are dropped ("Cal State Long Beach" vs
     "Long Beach St.", "UW-Milwaukee" vs "Milwaukee"). Deliberately strict so that
     "Michigan" ≠ "Michigan St." and "Texas" ≠ "Texas Tech".
     """
-    a, b = normalize_college(bbref_college), normalize_college(torvik_team)
+    a, b = normalize_college(nba_college), normalize_college(torvik_team)
     if not a or not b:
         return False
     if a == b or fuzz.token_sort_ratio(a, b) >= 92:
@@ -258,40 +308,36 @@ def college_match(bbref_college: str, torvik_team: str) -> bool:
 
 def attach_draft_outcomes(
     prospects: pd.DataFrame,
-    bbref_draft: pd.DataFrame,
+    nba_draft: pd.DataFrame,
     draft_year: int,
+    torvik_teams: dict,
     review: list | None = None,
 ) -> pd.DataFrame:
     """
-    Match BBRef college draft picks to Torvik prospects (season == draft_year).
+    Match NBA.com college draft picks to Torvik prospects (season == draft_year).
 
     Logic (each Torvik row can be matched at most once):
       1. Torvik pick: Torvik's own torvik_draft_pick (keyed to the player) equals
-         the BBRef pick number AND (name similarity ≥ PICK_NAME_THRESHOLD or the
+         the NBA.com pick number AND (name similarity ≥ PICK_NAME_THRESHOLD or the
          names share a first/last-name token — nicknames like "Bam"/"Edrice").
       2. Fallback for picks still unmatched: name similarity ≥ FUZZY_THRESHOLD
-         AND the BBRef college matches the Torvik team.
-      3. Torvik players with no BBRef match are labelled undrafted (pick_number=NaN).
+         AND the NBA.com college matches a team the player had on Torvik (any
+         season, so transfers count).
+      3. Torvik players with no match are labelled undrafted (pick_number=NaN).
     International / no-college picks are skipped. Picks that fail both steps stay
     unmatched (e.g. gap-year players whose last college season was draft_year-1).
 
     If `review` is a list, one dict per fallback match and per unmatched college
     pick is appended to it for human review.
 
-    Returns the prospects DataFrame with added columns:
-      pick_number, round, bbref_id, career_ws, career_ws48,
-      career_bpm, career_vorp, nba_seasons, nba_games
+    Returns the prospects DataFrame with added columns pick_number, round,
+    nba_player_id. Career labels are attached later by nba_player_id.
     """
-    outcome_cols = [
-        "pick_number", "round", "bbref_id",
-        "career_ws", "career_ws48", "career_bpm", "career_vorp",
-        "nba_seasons", "nba_games",
-    ]
+    outcome_cols = ["pick_number", "round", "nba_player_id"]
     for col in outcome_cols:
-        # Use None (object dtype) so both strings and numbers can be assigned
-        prospects[col] = None
+        prospects[col] = np.nan
 
-    year_draft = bbref_draft[bbref_draft["draft_year"] == draft_year].copy()
+    year_draft = nba_draft[nba_draft["draft_year"] == draft_year].copy()
     # Only try to match players who have a college listed (skip international/G-League)
     year_draft_college = year_draft[year_draft["college"].notna() & (year_draft["college"] != "")].copy()
 
@@ -301,7 +347,7 @@ def attach_draft_outcomes(
     p_names = prospects["player_name"].map(normalize_name)
     p_picks = pd.to_numeric(prospects.get("torvik_draft_pick"), errors="coerce")
     matched_prospect_indices = set()
-    match_for = {}  # BBRef row index → (prospect index, method, name score)
+    match_for = {}  # draft row index → (prospect index, method, name score)
 
     def _assign(didx, drow, pidx, method, score):
         matched_prospect_indices.add(pidx)
@@ -333,9 +379,12 @@ def attach_draft_outcomes(
             (fuzz.token_sort_ratio(normed, p_names[i]), i)
             for i in prospects.index if i not in matched_prospect_indices
         ]
+        college = _nba_college(drow["college"])
         scored = [
             s for s in scored
-            if s[0] >= FUZZY_THRESHOLD and college_match(drow["college"], prospects.at[s[1], "team"])
+            if s[0] >= FUZZY_THRESHOLD and any(
+                college_match(college, t)
+                for t in torvik_teams.get(prospects.at[s[1], "torvik_id"], {prospects.at[s[1], "team"]}))
         ]
         if scored:
             score, pidx = max(scored)
@@ -349,8 +398,8 @@ def attach_draft_outcomes(
             review.append({
                 "draft_year": draft_year,
                 "pick_number": drow["pick_number"],
-                "bbref_player": drow["player_name"],
-                "bbref_college": drow["college"],
+                "nba_player": drow["player_name"],
+                "nba_college": drow["college"],
                 "status": method,
                 "torvik_player": prospects.at[pidx, "player_name"] if pidx is not None else None,
                 "torvik_team": prospects.at[pidx, "team"] if pidx is not None else None,
@@ -358,6 +407,96 @@ def attach_draft_outcomes(
             })
 
     return prospects
+
+
+def _nba_college(name) -> str:
+    """NBA.com college string → the Torvik spelling (normalized)."""
+    n = normalize_college(name)
+    return NBA_COLLEGE_ALIASES.get(n, n)
+
+
+def _join_initials(normed: str) -> str:
+    """'m j walker' → 'mj walker', so Torvik's "M.J. Walker" scores higher against
+    NBA.com's "MJ Walker" than "CJ Walker" does."""
+    return re.sub(r"\b([a-z]) (?=[a-z]\b)", r"\1", normed)
+
+
+def _nba_name_ok(nba_normed: str, torvik_normed: str, score: float) -> bool:
+    """Name rule for NBA.com ↔ Torvik links that already agree on college.
+    A fuzzy score ≥ FUZZY_THRESHOLD, or a looser score when first initials agree
+    and a last name is shared ("Ish"/"Ishmael Smith", "Nigel Hayes-Davis"/"Nigel Hayes")."""
+    if score >= FUZZY_THRESHOLD:
+        return True
+    a, b = _name_tokens(nba_normed), _name_tokens(torvik_normed)
+    a_last, b_last = nba_normed.split()[-1:], torvik_normed.split()[-1:]
+    return (score >= PICK_NAME_THRESHOLD and nba_normed[:1] == torvik_normed[:1]
+            and bool(a & b & set(a_last + b_last)))
+
+
+def _best_name_college(df, names, crow, colleges, rows_ok, torvik_teams):
+    """Best (score, index) among rows_ok whose name passes _nba_name_ok and whose
+    player's Torvik teams (any season, so transfers count) include an NBA.com college.
+    `names` is df's player_name through normalize_name + _join_initials."""
+    nba_normed = _join_initials(normalize_name(crow["player_name"]))
+    hits = process.extract(nba_normed, names[rows_ok].to_dict(), scorer=fuzz.token_sort_ratio,
+                           score_cutoff=PICK_NAME_THRESHOLD, limit=None)
+    colleges = [_nba_college(c) for c in colleges if isinstance(c, str)]
+    best = None
+    for torvik_normed, score, i in hits:
+        if not _nba_name_ok(nba_normed, torvik_normed, score):
+            continue
+        teams = torvik_teams.get(df.at[i, "torvik_id"], {df.at[i, "team"]})
+        if any(college_match(c, t) for c in colleges for t in teams):
+            key = (score, df.at[i, "season_year"])
+            if best is None or key > best[0]:
+                best = (key, i)
+    return (best[0][0], best[1]) if best else None
+
+
+def link_nba_undrafted(
+    combined: pd.DataFrame,
+    nba_careers: pd.DataFrame,
+    torvik_teams: dict,
+    review: list | None = None,
+) -> pd.DataFrame:
+    """
+    Set nba_player_id for undrafted players who reached the NBA (no NBA.com draft
+    record), on their final college season: name + college (any Torvik team the
+    player had), with the NBA debut 1 … UNDRAFTED_DEBUT_WINDOW seasons after that
+    college season. Runs over all draft years at once so the best-scoring row wins
+    (MJ vs CJ Walker, same school, different years).
+    """
+    used = set(combined["nba_player_id"].dropna())
+    undrafted = nba_careers[nba_careers["dh_pick"].isna() & nba_careers["draft_pick"].isna()
+                            & ~nba_careers["nba_player_id"].isin(used)]
+    final = combined["is_final_season"] != 0  # 1, or NaN when next season's data is missing
+    names = combined["player_name"].map(normalize_name).map(_join_initials)
+    for _, crow in undrafted.iterrows():
+        # True debut (PlayerIndex), not first season in our logs: they start in 2008-09
+        debut = crow["debut_season"] if pd.notna(crow.get("debut_season")) else crow["first_season"]
+        window = combined["draft_year_col"].between(debut - UNDRAFTED_DEBUT_WINDOW, debut - 1)
+        rows_ok = final & window & combined["nba_player_id"].isna()
+        hit = _best_name_college(combined, names, crow, [crow["college"]], rows_ok, torvik_teams)
+        if hit:
+            score, pidx = hit
+            combined.at[pidx, "nba_player_id"] = crow["nba_player_id"]
+            if review is not None:
+                review.append({
+                    "draft_year": combined.at[pidx, "season_year"],
+                    "nba_player": crow["player_name"], "nba_college": crow["college"],
+                    "nba_debut": debut, "torvik_player": combined.at[pidx, "player_name"],
+                    "torvik_team": combined.at[pidx, "team"], "name_score": round(score, 1),
+                })
+    return combined
+
+
+def attach_nba_labels(combined: pd.DataFrame, nba_careers: pd.DataFrame) -> pd.DataFrame:
+    """NBA career labels by nba_player_id. NaN for players who never played an NBA
+    game (undrafted, or drafted and never appeared)."""
+    labels = nba_careers[["nba_player_id"] + NBA_LABEL_COLS]
+    out = combined.merge(labels, on="nba_player_id", how="left")
+    assert len(out) == len(combined)
+    return out
 
 
 # ---------------------------------------------------------------------------
@@ -572,14 +711,17 @@ def run(years: list[int] | None = None, prospect_only: bool = False) -> pd.DataF
         years = TRAIN_YEARS
 
     print("Loading raw data …")
-    bbref_draft = load_bbref_draft()
+    nba_draft = load_nba_draft()
+    nba_careers = load_nba_careers()
     torvik_all = load_barttorvik()
     combine_all = load_combine()
     team_ratings = load_team_ratings()
-    careers = load_careers()
 
     all_years = []
     match_review = []
+    nba_review = []
+    # Every team each Torvik player appeared for, so NBA.com colleges match transfers
+    torvik_teams = torvik_all.groupby("torvik_id")["team"].agg(lambda t: set(t.dropna())).to_dict()
     for year in sorted(years):
         print(f"\n── {year} ──")
         prospects = build_prospect_pool(torvik_all, year)
@@ -595,12 +737,13 @@ def run(years: list[int] | None = None, prospect_only: bool = False) -> pd.DataF
         else:
             print(f"  Final-season flag unknown (no Torvik data for {year + 1})")
 
-        prospects = attach_draft_outcomes(prospects, bbref_draft, year, review=match_review)
+        prospects = attach_draft_outcomes(prospects, nba_draft, year, torvik_teams, review=match_review)
         n_drafted = int(prospects["pick_number"].notna().sum())
         n_review = [r for r in match_review if r["draft_year"] == year]
         print(f"  Matched college draft picks: {n_drafted} "
               f"({sum(r['status'] == 'fallback' for r in n_review)} via name+college fallback, "
               f"{sum(r['status'] == 'unmatched' for r in n_review)} college picks unmatched)")
+
 
         prospects = attach_combine(prospects, combine_all, year)
         n_combine = int(prospects["combine_height_no_shoes"].notna().sum()) if "combine_height_no_shoes" in prospects.columns else 0
@@ -619,12 +762,6 @@ def run(years: list[int] | None = None, prospect_only: bool = False) -> pd.DataF
         prospects["years_in_college"] = prospects["class_year"].apply(encode_class_year)
         prospects["draft_year_col"] = year
 
-        # VORP per season (rate-based NBA value label)
-        if "career_vorp" in prospects.columns and "nba_seasons" in prospects.columns:
-            vorp = pd.to_numeric(prospects["career_vorp"], errors="coerce")
-            seasons = pd.to_numeric(prospects["nba_seasons"], errors="coerce").clip(lower=1)
-            prospects["vorp_per_season"] = np.where(vorp.notna(), vorp / seasons, np.nan)
-
         # Rim attempts per game (volume context for rim_pct)
         if "rim_attempts" in prospects.columns and "games" in prospects.columns:
             rim_att = pd.to_numeric(prospects["rim_attempts"], errors="coerce")
@@ -634,6 +771,15 @@ def run(years: list[int] | None = None, prospect_only: bool = False) -> pd.DataF
         all_years.append(prospects)
 
     combined = pd.concat(all_years, ignore_index=True)
+
+    # NBA outcome labels: drafted players via their draft record, undrafted players
+    # who reached the NBA via name + college (see link_nba_undrafted)
+    combined["nba_player_id"] = pd.to_numeric(combined["nba_player_id"], errors="coerce")
+    combined = link_nba_undrafted(combined, nba_careers, torvik_teams, review=nba_review)
+    combined = attach_nba_labels(combined, nba_careers)
+    played = combined["nba_games"].notna()
+    print(f"\nNBA careers linked: {int((played & (combined['drafted'] == 1)).sum())} drafted, "
+          f"{int((played & (combined['drafted'] == 0)).sum())} undrafted")
 
     # Conference-adjusted BPM: bpm relative to conference average (same year)
     # Contextualizes efficiency against competition level
@@ -645,21 +791,6 @@ def run(years: list[int] | None = None, prospect_only: bool = False) -> pd.DataF
         combined["adj_bpm"] = (
             pd.to_numeric(combined["bpm"], errors="coerce") - conf_avg_bpm
         ).round(3)
-
-    # Merge peak VORP metrics from per-season career scrape
-    if not careers.empty:
-        peak_cols = ["bbref_id", "peak_vorp_1yr", "peak_vorp_3yr"]
-        peak_cols = [c for c in peak_cols if c in careers.columns]
-        combined = combined.merge(
-            careers[peak_cols].drop_duplicates("bbref_id"),
-            on="bbref_id",
-            how="left",
-        )
-        n_peak = int(combined["peak_vorp_3yr"].notna().sum()) if "peak_vorp_3yr" in combined.columns else 0
-        print(f"Peak VORP (3yr) attached: {n_peak:,} players")
-    else:
-        combined["peak_vorp_1yr"] = np.nan
-        combined["peak_vorp_3yr"] = np.nan
 
     print("\nComputing teammate BPM …")
     combined = compute_teammate_bpm(combined, torvik_all)
@@ -679,6 +810,9 @@ def run(years: list[int] | None = None, prospect_only: bool = False) -> pd.DataF
         print(f"\nDraft-match review ({len(review_df)} rows) → {review_path}")
         with pd.option_context("display.width", 200, "display.max_rows", 500):
             print(review_df.to_string(index=False))
+    nba_review_path = DATA_PROCESSED / "nba_undrafted_review.csv"
+    pd.DataFrame(nba_review).to_csv(nba_review_path, index=False)
+    print(f"Undrafted NBA links ({len(nba_review)} rows) → {nba_review_path}")
     drafted_returning = combined[(combined["drafted"] == 1) & (combined["is_final_season"] == 0)]
     if not drafted_returning.empty:
         print(f"\nWARNING: {len(drafted_returning)} drafted rows have a Torvik row the next season:")

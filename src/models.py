@@ -13,6 +13,7 @@ Usage:
     python src/models.py              # CV + holdout (EVAL_YEARS), predict PROSPECT_YEAR
     python src/models.py --predict    # load saved model, predict 2025 class
     python src/models.py --holdout    # re-run holdout eval only (no retraining)
+    python src/models.py --seeds 1    # single model instead of the 5-seed average (outputs suffixed _seeds1)
 """
 
 import argparse
@@ -81,6 +82,43 @@ REGRESSOR_PARAMS = {
     "seed": RANDOM_STATE,
     "n_jobs": -1,
 }
+
+
+# Models per fit, averaged over consecutive seeds (see SeedEnsemble)
+DEFAULT_SEEDS = 5
+
+
+class SeedEnsemble:
+    """
+    Average of XGBoost models that differ only in their random seed.
+
+    subsample / colsample_bytree draw random rows and columns per tree, so each
+    seed gives a slightly different model; averaging their predictions cuts that
+    noise without changing what the model learns.
+    """
+
+    def __init__(self, models: list):
+        self.models = models
+
+    @property
+    def feature_names_in_(self):
+        return self.models[0].feature_names_in_
+
+    def predict_proba(self, X):
+        return np.mean([m.predict_proba(X) for m in self.models], axis=0)
+
+    def predict(self, X):
+        return np.mean([m.predict(X) for m in self.models], axis=0)
+
+
+def _fit_seeds(model_cls, params: dict, X, y, sample_weight, n_seeds: int = 1):
+    """Fit one model per seed (params seed, seed+1, …). n_seeds=1 returns the plain model."""
+    models = []
+    for i in range(n_seeds):
+        model = model_cls(**{**params, "seed": params["seed"] + i})
+        model.fit(X, y, sample_weight=sample_weight, verbose=False)
+        models.append(model)
+    return models[0] if n_seeds == 1 else SeedEnsemble(models)
 
 
 # ---------------------------------------------------------------------------
@@ -227,6 +265,7 @@ def forward_chain_cv(
     years: list[int],
     label_col: str = "pick_tier",
     verbose: bool = True,
+    n_seeds: int = 1,
 ) -> dict:
     """
     Forward-chaining CV for the draft tier classifier: for each test year,
@@ -253,8 +292,7 @@ def forward_chain_cv(
         class_weights = np.where(class_counts > 0, len(y_train) / (4 * class_counts), 1.0)
         sample_weights = class_weights[y_train]
 
-        model = xgb.XGBClassifier(**CLASSIFIER_PARAMS)
-        model.fit(X_train, y_train, sample_weight=sample_weights, verbose=False)
+        model = _fit_seeds(xgb.XGBClassifier, CLASSIFIER_PARAMS, X_train, y_train, sample_weights, n_seeds)
 
         probs = model.predict_proba(X_test)  # shape (n, 4)
         picks = pd.to_numeric(pool.loc[test_mask, "pick_number"], errors="coerce").values
@@ -307,7 +345,8 @@ def train_tier_classifier(
     pool: pd.DataFrame,
     feature_names: list[str],
     label_col: str = "pick_tier",
-) -> xgb.XGBClassifier:
+    n_seeds: int = 1,
+) -> xgb.XGBClassifier | SeedEnsemble:
     """Train the draft tier classifier on all available data."""
     X = pool[feature_names]
     y = pool[label_col].values
@@ -315,16 +354,15 @@ def train_tier_classifier(
     class_weights = np.where(class_counts > 0, len(y) / (4 * class_counts), 1.0)
     sample_weights = class_weights[y]
 
-    model = xgb.XGBClassifier(**CLASSIFIER_PARAMS)
-    model.fit(X, y, sample_weight=sample_weights, verbose=False)
-    return model
+    return _fit_seeds(xgb.XGBClassifier, CLASSIFIER_PARAMS, X, y, sample_weights, n_seeds)
 
 
 def train_value_regressor(
     pool: pd.DataFrame,
     feature_names: list[str],
     target: str = "vorp_per_season",
-) -> xgb.XGBRegressor:
+    n_seeds: int = 1,
+) -> xgb.XGBRegressor | SeedEnsemble:
     """Train VORP regressor on drafted players with valid outcomes."""
     drafted = pool[
         (pool["drafted"] == 1) &
@@ -338,9 +376,7 @@ def train_value_regressor(
     X = drafted[feature_names]
     y = drafted[target].values
 
-    model = xgb.XGBRegressor(**REGRESSOR_PARAMS)
-    model.fit(X, y, sample_weight=weight, verbose=False)
-    return model
+    return _fit_seeds(xgb.XGBRegressor, REGRESSOR_PARAMS, X, y, weight, n_seeds)
 
 
 # ---------------------------------------------------------------------------
@@ -568,6 +604,8 @@ def explain_predictions(
     """Compute SHAP values and generate a summary plot."""
     import matplotlib.pyplot as plt
 
+    if isinstance(model, SeedEnsemble):
+        model = model.models[0]  # same seed as the single-model run
     explainer = shap.TreeExplainer(model)
     shap_values = explainer(X)
 
@@ -596,11 +634,16 @@ def _prepare(df_part: pd.DataFrame, size_models: dict) -> tuple[pd.DataFrame, li
     return out, feature_names
 
 
-def run(predict_year: int | None = None, hybrid: bool = False, blend: bool = False, peak: bool = False):
+def run(predict_year: int | None = None, hybrid: bool = False, blend: bool = False, peak: bool = False,
+        n_seeds: int = DEFAULT_SEEDS):
     DATA_FEATURES.mkdir(parents=True, exist_ok=True)
 
     label_col = "hybrid_tier" if hybrid else "pick_tier"
-    rankings_suffix = ("_hybrid" if hybrid else "") + ("_blend" if blend else "") + ("_peak" if peak else "")
+    seeds_suffix = f"_seeds{n_seeds}" if n_seeds != DEFAULT_SEEDS else ""
+    rankings_suffix = ("_hybrid" if hybrid else "") + ("_blend" if blend else "") + ("_peak" if peak else "") + seeds_suffix
+    if n_seeds > 1:
+        base = CLASSIFIER_PARAMS["seed"]
+        print(f"── SEED AVERAGING: {n_seeds} models per fit (seeds {base}–{base + n_seeds - 1}) ──\n")
     if hybrid:
         print("── HYBRID LABEL MODE ──")
         print(f"  Drafted players with ≥{HYBRID_MIN_SEASONS} NBA seasons relabeled by VORP/season")
@@ -646,7 +689,7 @@ def run(predict_year: int | None = None, hybrid: bool = False, blend: bool = Fal
     cv_years = [y for y in TRAIN_YEARS if y >= 2012]  # ≥4 earlier years to train on
     print(f"\n── Forward-chaining CV ({cv_years[0]}–{cv_years[-1]}, train on earlier years only) ──")
     cv_results = forward_chain_cv(pool, tier_features, cv_years,
-                                  label_col=label_col, verbose=True)
+                                  label_col=label_col, verbose=True, n_seeds=n_seeds)
 
     print("\n── CV Summary (final-season population, mean of per-year metrics) ──")
     print_metrics(cv_results, indent="")
@@ -665,9 +708,9 @@ def run(predict_year: int | None = None, hybrid: bool = False, blend: bool = Fal
 
     # ── Models on TRAIN_YEARS: holdout evaluation (final model in hybrid mode) ─
     print(f"\n── Training on {TRAIN_YEARS[0]}–{TRAIN_YEARS[-1]} ──")
-    holdout_model = train_tier_classifier(pool, tier_features, label_col=label_col)
+    holdout_model = train_tier_classifier(pool, tier_features, label_col=label_col, n_seeds=n_seeds)
     vorp_target = "peak_vorp_3yr" if peak else "vorp_per_season"
-    value_model = train_value_regressor(pool, value_features, target=vorp_target)
+    value_model = train_value_regressor(pool, value_features, target=vorp_target, n_seeds=n_seeds)
 
     print(f"\n── Holdout Evaluation on {EVAL_YEARS} ──")
     holdout_results = evaluate_holdout(df, holdout_model, value_model, feature_names, EVAL_YEARS,
@@ -686,7 +729,7 @@ def run(predict_year: int | None = None, hybrid: bool = False, blend: bool = Fal
         print(f"\n── Training final tier model on {final_pool['draft_year_col'].min()}–"
               f"{final_pool['draft_year_col'].max()} ({len(final_pool):,} final-season rows, "
               f"{final_pool['drafted'].sum()} drafted) ──")
-        tier_model = train_tier_classifier(final_pool, tier_features, label_col=label_col)
+        tier_model = train_tier_classifier(final_pool, tier_features, label_col=label_col, n_seeds=n_seeds)
 
     # Save models
     model_dir = DATA_FEATURES / "models"
@@ -694,7 +737,7 @@ def run(predict_year: int | None = None, hybrid: bool = False, blend: bool = Fal
     classifier_path = model_dir / f"tier_classifier{rankings_suffix}.pkl"
     with open(classifier_path, "wb") as f:
         pickle.dump(tier_model, f)
-    value_regressor_name = "value_regressor_peak.pkl" if peak else "value_regressor.pkl"
+    value_regressor_name = f"value_regressor{'_peak' if peak else ''}{seeds_suffix}.pkl"
     with open(model_dir / value_regressor_name, "wb") as f:
         pickle.dump(value_model, f)
     pd.Series(feature_names).to_csv(model_dir / "feature_names.csv", index=False)
@@ -749,6 +792,8 @@ if __name__ == "__main__":
                         help="Rank by blend_score = 0.75*norm(tier_score) + 0.25*norm(proj_vorp)")
     parser.add_argument("--peak", action="store_true",
                         help="Train value regressor on peak_vorp_3yr instead of career avg vorp_per_season")
+    parser.add_argument("--seeds", type=int, default=DEFAULT_SEEDS,
+                        help=f"Average this many XGBoost seeds per model (default {DEFAULT_SEEDS}; 1 = single model)")
     parser.add_argument("--year", type=int, default=None,
                         help="Draft year to predict (default: PROSPECT_YEAR in config)")
     args = parser.parse_args()
@@ -780,4 +825,4 @@ if __name__ == "__main__":
                                            peak=args.peak, size_models=size_models)
             print(rankings.head(50).to_string())
     else:
-        run(predict_year=args.year, hybrid=args.hybrid, blend=args.blend, peak=args.peak)
+        run(predict_year=args.year, hybrid=args.hybrid, blend=args.blend, peak=args.peak, n_seeds=args.seeds)

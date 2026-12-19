@@ -156,7 +156,7 @@ def final_season_mask(df: pd.DataFrame) -> pd.Series | None:
 
 
 def ranking_metrics(
-    probs: np.ndarray,
+    probs: np.ndarray | None,
     picks: np.ndarray,
     hybrid_tier: np.ndarray | None = None,
     score: np.ndarray | None = None,
@@ -166,7 +166,9 @@ def ranking_metrics(
     Metrics for one draft class, graded on `score`: the number the board is
     sorted by (board_score()). Defaults to tier_score.
 
-    probs: (n, 4) class probabilities; picks: actual pick number, NaN if undrafted.
+    probs: (n, 4) tier probabilities, or None for boards without tiers (hurdle; then
+           `score` is required and lottery_auc / n_prob50 are skipped).
+    picks: actual pick number, NaN if undrafted.
       ndcg60_value  — NDCG@60, relevance = career VORP per season (≥ 0; 0 if no NBA
                       career). HEADLINE: undrafted NBA players count, market-blind.
       ndcg60_peak   — NDCG@60, relevance = peak 3-yr VORP (else 1-yr, else career)
@@ -185,7 +187,8 @@ def ranking_metrics(
     out = {}
     try:
         out["draft_auc"] = roc_auc_score(drafted, tier_score)
-        out["lottery_auc"] = roc_auc_score(np.nan_to_num(picks, nan=99) <= 14, probs[:, 3])
+        if probs is not None:
+            out["lottery_auc"] = roc_auc_score(np.nan_to_num(picks, nan=99) <= 14, probs[:, 3])
     except ValueError:
         pass
     if drafted.sum() > 5:
@@ -194,7 +197,8 @@ def ranking_metrics(
     out["ndcg60"] = ndcg_score(rel[None, :], tier_score[None, :], k=60)
     order = np.argsort(-tier_score, kind="stable")
     out["prec30"] = drafted[order][:30].mean()
-    out["n_prob50"] = int(((1 - probs[:, 0]) > 0.5).sum())
+    if probs is not None:
+        out["n_prob50"] = int(((1 - probs[:, 0]) > 0.5).sum())
     if hybrid_tier is not None:
         rel_h = 2.0 ** np.asarray(hybrid_tier, dtype=float) - 1
         out["ndcg60_hybrid"] = ndcg_score(rel_h[None, :], tier_score[None, :], k=60)
@@ -363,13 +367,15 @@ def print_metrics(m: dict, indent: str = "  ") -> None:
     print(f"{indent}NDCG@60 (rel = career VORP):   {m.get('ndcg60_value', float('nan')):.3f}   ← headline")
     print(f"{indent}NDCG@60 (rel = peak VORP):     {m.get('ndcg60_peak', float('nan')):.3f}")
     print(f"{indent}Draft AUC (board score):       {m.get('draft_auc', float('nan')):.3f}")
-    print(f"{indent}Lottery AUC (p_lottery):       {m.get('lottery_auc', float('nan')):.3f}")
+    if "lottery_auc" in m:
+        print(f"{indent}Lottery AUC (p_lottery):       {m['lottery_auc']:.3f}")
     print(f"{indent}Spearman ρ (board, pick):      {m.get('spearman_pick', float('nan')):.3f}")
     print(f"{indent}NDCG@60 (rel = 61 − pick):     {m.get('ndcg60', float('nan')):.3f}")
     if "ndcg60_hybrid" in m:
         print(f"{indent}NDCG@60 (rel = 2^hybrid − 1):  {m['ndcg60_hybrid']:.3f}")
     print(f"{indent}Precision@30 (drafted):        {m.get('prec30', float('nan')):.3f}")
-    print(f"{indent}# draft_prob > 0.5 per class:  {m.get('n_prob50', float('nan')):.0f}")
+    if "n_prob50" in m:
+        print(f"{indent}# draft_prob > 0.5 per class:  {m['n_prob50']:.0f}")
 
 
 # ---------------------------------------------------------------------------

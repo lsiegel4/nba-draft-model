@@ -87,6 +87,13 @@ REGRESSOR_PARAMS = {
 # Models per fit, averaged over consecutive seeds (see SeedEnsemble)
 DEFAULT_SEEDS = 5
 
+# --blend: weight on min-max tier_score (rest on projected value). Forward CV,
+# headline metric, 2012–22: 0.6–0.75 best with the career value target
+BLEND_TIER_WEIGHT = 0.75
+
+# NBA outcome columns used to grade boards (headline: career VORP per season)
+OUTCOME_COLS = ["vorp_per_season", "peak_vorp_3yr", "peak_vorp_1yr"]
+
 
 class SeedEnsemble:
     """
@@ -152,21 +159,28 @@ def ranking_metrics(
     probs: np.ndarray,
     picks: np.ndarray,
     hybrid_tier: np.ndarray | None = None,
+    score: np.ndarray | None = None,
+    outcomes: pd.DataFrame | None = None,
 ) -> dict:
     """
-    Metrics for one draft class, computed from tier_score (the ranking score).
+    Metrics for one draft class, graded on `score`: the number the board is
+    sorted by (board_score()). Defaults to tier_score.
 
     probs: (n, 4) class probabilities; picks: actual pick number, NaN if undrafted.
-      draft_auc     — AUC of tier_score for drafted vs. undrafted
+      ndcg60_value  — NDCG@60, relevance = career VORP per season (≥ 0; 0 if no NBA
+                      career). HEADLINE: undrafted NBA players count, market-blind.
+      ndcg60_peak   — NDCG@60, relevance = peak 3-yr VORP (else 1-yr, else career)
+      draft_auc     — AUC of score for drafted vs. undrafted
       lottery_auc   — AUC of p_lottery for pick ≤ 14
-      spearman_pick — Spearman(tier_score, pick) among drafted (sign flipped: higher = better)
+      spearman_pick — Spearman(score, pick) among drafted (sign flipped: higher = better)
       ndcg60        — NDCG@60, relevance = 61 − pick (0 if undrafted)
-      prec30        — share of model top-30 that was drafted
+      prec30        — share of the board's top-30 that was drafted
       n_prob50      — number of players with draft_prob > 0.5
       ndcg60_hybrid — NDCG@60, relevance = 2^hybrid_tier − 1 (only if hybrid_tier given)
+    The value metrics need `outcomes` (OUTCOME_COLS for the same rows).
     """
     picks = np.asarray(picks, dtype=float)
-    tier_score = probs @ np.arange(4)
+    tier_score = probs @ np.arange(4) if score is None else np.asarray(score, dtype=float)
     drafted = ~np.isnan(picks)
     out = {}
     try:
@@ -184,6 +198,14 @@ def ranking_metrics(
     if hybrid_tier is not None:
         rel_h = 2.0 ** np.asarray(hybrid_tier, dtype=float) - 1
         out["ndcg60_hybrid"] = ndcg_score(rel_h[None, :], tier_score[None, :], k=60)
+    if outcomes is not None:
+        career = pd.to_numeric(outcomes["vorp_per_season"], errors="coerce")
+        peak = (pd.to_numeric(outcomes["peak_vorp_3yr"], errors="coerce")
+                .fillna(pd.to_numeric(outcomes["peak_vorp_1yr"], errors="coerce"))
+                .fillna(career))
+        for key, val in (("ndcg60_value", career), ("ndcg60_peak", peak)):
+            rel_v = val.fillna(0).clip(lower=0).to_numpy()
+            out[key] = ndcg_score(rel_v[None, :], tier_score[None, :], k=60)
     return out
 
 
@@ -266,12 +288,16 @@ def forward_chain_cv(
     label_col: str = "pick_tier",
     verbose: bool = True,
     n_seeds: int = 1,
+    blend: bool = False,
+    value_features: list[str] | None = None,
+    value_target: str = "vorp_per_season",
 ) -> dict:
     """
-    Forward-chaining CV for the draft tier classifier: for each test year,
-    train only on earlier years of the pool, predict the test year's pool
-    (its final-season population). Metrics come from ranking_metrics() on
-    tier_score and are averaged across test years.
+    Forward-chaining CV: for each test year, train only on earlier years of the
+    pool, predict the test year's pool (its final-season population), and grade
+    the board's own sort column (board_score) with ranking_metrics(); metrics
+    are averaged across test years. With blend=True a value regressor is also
+    trained per fold, so the blended board is what gets graded.
     """
     all_probs, all_tiers, per_year = [], [], []
     hybrid = label_col == "hybrid_tier"
@@ -295,8 +321,15 @@ def forward_chain_cv(
         model = _fit_seeds(xgb.XGBClassifier, CLASSIFIER_PARAMS, X_train, y_train, sample_weights, n_seeds)
 
         probs = model.predict_proba(X_test)  # shape (n, 4)
+        proj = None
+        if blend:
+            value_model = train_value_regressor(pool[train_mask], value_features,
+                                                target=value_target, n_seeds=n_seeds)
+            proj = value_model.predict(pool.loc[test_mask, value_features])
+        score = board_score(probs @ np.arange(4), proj, blend)
         picks = pd.to_numeric(pool.loc[test_mask, "pick_number"], errors="coerce").values
-        m = ranking_metrics(probs, picks, y_test if hybrid else None)
+        m = ranking_metrics(probs, picks, y_test if hybrid else None, score=score,
+                            outcomes=pool.loc[test_mask, OUTCOME_COLS])
         m.update({"year": test_year, "n_test": int(test_mask.sum()), "n_drafted": int((~np.isnan(picks)).sum())})
         per_year.append(m)
         all_probs.append(probs)
@@ -304,7 +337,7 @@ def forward_chain_cv(
 
         if verbose:
             line = (f"  {test_year}: n={m['n_test']}, drafted={m['n_drafted']} | "
-                    f"draft AUC={m.get('draft_auc', float('nan')):.3f} "
+                    f"NDCG@60(value)={m['ndcg60_value']:.3f} draft AUC={m.get('draft_auc', float('nan')):.3f} "
                     f"ρ={m.get('spearman_pick', float('nan')):.3f} "
                     f"NDCG@60={m['ndcg60']:.3f} P@30={m['prec30']:.2f} "
                     f"#p>.5={m['n_prob50']}")
@@ -327,9 +360,11 @@ def forward_chain_cv(
 
 def print_metrics(m: dict, indent: str = "  ") -> None:
     """Print the averaged ranking metrics from forward_chain_cv / evaluate_holdout."""
-    print(f"{indent}Draft AUC (tier_score):        {m.get('draft_auc', float('nan')):.3f}")
+    print(f"{indent}NDCG@60 (rel = career VORP):   {m.get('ndcg60_value', float('nan')):.3f}   ← headline")
+    print(f"{indent}NDCG@60 (rel = peak VORP):     {m.get('ndcg60_peak', float('nan')):.3f}")
+    print(f"{indent}Draft AUC (board score):       {m.get('draft_auc', float('nan')):.3f}")
     print(f"{indent}Lottery AUC (p_lottery):       {m.get('lottery_auc', float('nan')):.3f}")
-    print(f"{indent}Spearman ρ (tier_score, pick): {m.get('spearman_pick', float('nan')):.3f}")
+    print(f"{indent}Spearman ρ (board, pick):      {m.get('spearman_pick', float('nan')):.3f}")
     print(f"{indent}NDCG@60 (rel = 61 − pick):     {m.get('ndcg60', float('nan')):.3f}")
     if "ndcg60_hybrid" in m:
         print(f"{indent}NDCG@60 (rel = 2^hybrid − 1):  {m['ndcg60_hybrid']:.3f}")
@@ -396,6 +431,22 @@ def _minmax(s: pd.Series) -> pd.Series:
     return (s - lo) / (hi - lo)
 
 
+def board_score(tier_score, proj_value, blend: bool) -> np.ndarray:
+    """
+    The number a board is sorted by — the single definition shared by the
+    rankings, the holdout sheets and CV, so evaluation grades the board you read.
+      default: tier_score
+      blend:   BLEND_TIER_WEIGHT × minmax(tier_score) + rest × minmax(proj_value),
+               min-max within the class
+    """
+    tier_score = pd.Series(np.asarray(tier_score, dtype=float))
+    if not blend:
+        return tier_score.to_numpy()
+    proj_value = pd.Series(np.asarray(proj_value, dtype=float))
+    return (BLEND_TIER_WEIGHT * _minmax(tier_score)
+            + (1 - BLEND_TIER_WEIGHT) * _minmax(proj_value)).to_numpy()
+
+
 def predict_draft_class(
     df_year: pd.DataFrame,
     tier_model: xgb.XGBClassifier,
@@ -409,7 +460,7 @@ def predict_draft_class(
     Apply both models to a draft class (one row per prospect).
     Returns a ranked DataFrame with probabilities and projected value.
 
-    If blend=True, ranks by blend_score = 0.75 * norm(tier_score) + 0.25 * norm(proj_vorp).
+    If blend=True, ranks by blend_score (board_score: BLEND_TIER_WEIGHT tier, rest value).
     If peak=True, the value column is proj_peak_vorp (trained on peak_vorp_3yr).
 
     Only final-season rows are ranked when is_final_season is known for the
@@ -451,9 +502,7 @@ def predict_draft_class(
     results[vorp_col] = proj_vorp.round(3)
 
     if blend:
-        norm_tier = _minmax(results["tier_score"])
-        norm_vorp = _minmax(results[vorp_col])
-        results["blend_score"] = (0.75 * norm_tier + 0.25 * norm_vorp).round(4)
+        results["blend_score"] = board_score(results["tier_score"], results[vorp_col], blend).round(4)
         results = results.sort_values("blend_score", ascending=False).reset_index(drop=True)
     else:
         results = results.sort_values("tier_score", ascending=False).reset_index(drop=True)
@@ -476,11 +525,12 @@ def evaluate_holdout(
     eval_years: list[int],
     hybrid: bool = False,
     size_models: dict | None = None,
+    blend: bool = False,
 ) -> dict:
     """
     True out-of-sample evaluation on years held out from training.
 
-    Metrics (ranking_metrics on tier_score) are computed on each year's
+    Metrics (ranking_metrics on the board's sort column, board_score) are computed on each year's
     final-season population — the same population the model trains on and the
     CV evaluates — and averaged across years. Also saves a ranked sheet of the
     final-season rows for each year with actual pick outcomes.
@@ -511,7 +561,8 @@ def evaluate_holdout(
         proj_vorp = value_model.predict(_model_cols(value_model, X_year))
         picks = pd.to_numeric(df_year["pick_number"], errors="coerce").values
         hybrid_tier = build_hybrid_labels(df_year)[0]["hybrid_tier"].values if hybrid else None
-        m = ranking_metrics(probs, picks, hybrid_tier)
+        score = board_score(probs @ np.arange(4), proj_vorp, blend)
+        m = ranking_metrics(probs, picks, hybrid_tier, score=score, outcomes=df_year[OUTCOME_COLS])
         m.update({"year": year, "n_test": len(df_year), "n_drafted": int((~np.isnan(picks)).sum())})
         per_year.append(m)
         all_probs.append(probs)
@@ -528,7 +579,11 @@ def evaluate_holdout(
         ranked["draft_prob"]  = (1 - probs[:, 0]).round(3)
         ranked["tier_score"]  = (probs @ np.arange(4)).round(3)
         ranked["proj_vorp"]   = proj_vorp.round(3)
-        ranked = ranked.sort_values("tier_score", ascending=False).reset_index(drop=True)
+        sort_col = "tier_score"
+        if blend:
+            ranked["blend_score"] = score.round(4)
+            sort_col = "blend_score"
+        ranked = ranked.sort_values(sort_col, ascending=False).reset_index(drop=True)
         ranked.index = ranked.index + 1
         ranked.index.name = "model_rank"
 
@@ -688,8 +743,11 @@ def run(predict_year: int | None = None, hybrid: bool = False, blend: bool = Fal
     # ── Forward-chaining CV ───────────────────────────────────────────────────
     cv_years = [y for y in TRAIN_YEARS if y >= 2012]  # ≥4 earlier years to train on
     print(f"\n── Forward-chaining CV ({cv_years[0]}–{cv_years[-1]}, train on earlier years only) ──")
+    vorp_target = "peak_vorp_3yr" if peak else "vorp_per_season"
+    print(f"  Grading each board by its sort column: {'blend_score' if blend else 'tier_score'}")
     cv_results = forward_chain_cv(pool, tier_features, cv_years,
-                                  label_col=label_col, verbose=True, n_seeds=n_seeds)
+                                  label_col=label_col, verbose=True, n_seeds=n_seeds,
+                                  blend=blend, value_features=value_features, value_target=vorp_target)
 
     print("\n── CV Summary (final-season population, mean of per-year metrics) ──")
     print_metrics(cv_results, indent="")
@@ -709,12 +767,11 @@ def run(predict_year: int | None = None, hybrid: bool = False, blend: bool = Fal
     # ── Models on TRAIN_YEARS: holdout evaluation (final model in hybrid mode) ─
     print(f"\n── Training on {TRAIN_YEARS[0]}–{TRAIN_YEARS[-1]} ──")
     holdout_model = train_tier_classifier(pool, tier_features, label_col=label_col, n_seeds=n_seeds)
-    vorp_target = "peak_vorp_3yr" if peak else "vorp_per_season"
     value_model = train_value_regressor(pool, value_features, target=vorp_target, n_seeds=n_seeds)
 
     print(f"\n── Holdout Evaluation on {EVAL_YEARS} ──")
     holdout_results = evaluate_holdout(df, holdout_model, value_model, feature_names, EVAL_YEARS,
-                                       hybrid=hybrid, size_models=size_models)
+                                       hybrid=hybrid, size_models=size_models, blend=blend)
 
     # ── Final tier model for the prediction year ─────────────────────────────
     # Hybrid: NBA-outcome labels are immature after TRAIN_YEARS, keep that model.
@@ -789,7 +846,7 @@ if __name__ == "__main__":
     parser.add_argument("--hybrid", action="store_true",
                         help="Train with performance-adjusted labels (VORP-based) instead of pick position")
     parser.add_argument("--blend", action="store_true",
-                        help="Rank by blend_score = 0.75*norm(tier_score) + 0.25*norm(proj_vorp)")
+                        help="Rank by blend_score = BLEND_TIER_WEIGHT*norm(tier_score) + rest*norm(proj_vorp)")
     parser.add_argument("--peak", action="store_true",
                         help="Train value regressor on peak_vorp_3yr instead of career avg vorp_per_season")
     parser.add_argument("--seeds", type=int, default=DEFAULT_SEEDS,
@@ -817,7 +874,7 @@ if __name__ == "__main__":
                 print("Note: the saved regular-mode classifier is trained on all years before the "
                       "prediction year, so EVAL_YEARS may be in-sample here.")
             evaluate_holdout(df, tier_model, value_model, feature_names, EVAL_YEARS, hybrid=args.hybrid,
-                             size_models=size_models)
+                             size_models=size_models, blend=args.blend)
         else:
             yr = args.year or PROSPECT_YEAR
             df_yr = df[df["draft_year_col"] == yr].copy()

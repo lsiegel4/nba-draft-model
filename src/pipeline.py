@@ -97,7 +97,7 @@ COMBINE_ALIASES = {
 # NBA career outcome labels, from data/processed/nba_careers.csv (src/nba_metrics.py)
 NBA_LABEL_COLS = [
     "career_vorp", "vorp_per_season", "peak_vorp_1yr", "peak_vorp_3yr",
-    "career_ws", "career_ws48", "career_bpm", "nba_seasons", "nba_games", "career_mp",
+    "career_ws", "career_ws48", "career_bpm", "nba_seasons", "nba_games", "career_mp", "value_z",
 ]
 # Undrafted players are linked if their first NBA season starts within this many
 # seasons of their final college season (G League / overseas detours: Javonte Green 5,

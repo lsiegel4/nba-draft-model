@@ -3,10 +3,15 @@ Hurdle model: expected NBA value of every final-season college player.
 
   P(made NBA)    — binary XGBoost classifier on all final-season players;
                    "made NBA" = at least HURDLE_MIN_MINUTES career NBA minutes
-  value if made  — XGBoost regressor of career VORP per season, trained on the
-                   players who cleared the hurdle (drafted AND undrafted)
+  value if made  — XGBoost regressor of career VORP per season clipped at 0, trained
+                   on the players who cleared the hurdle (drafted AND undrafted)
   exp_vorp       — P(made NBA) × value if made; players who never make it count
                    as 0 (short careers average ~0 VORP anyway). Boards sort by it.
+
+VORP's zero is replacement level, and a team can always bench or cut a player, so
+a below-replacement career is worth no less than none: the target is clipped at 0.
+That also makes exp_vorp the expected relevance of the headline metric, which
+scores career VORP clipped at 0.
 
 Market-blind: no draft-position labels and no market features (has_combine).
 Graded with the same forward CV, ranking_metrics and headline metric (NDCG@60
@@ -50,7 +55,7 @@ from src.models import (
 # Career NBA minutes needed to count as "made the NBA" (a real role, not a cameo)
 HURDLE_MIN_MINUTES = 500
 
-# Value-if-made target (matches the headline metric)
+# Value-if-made target, clipped at 0 in train_hurdle (matches the headline metric's relevance)
 VALUE_TARGET = "vorp_per_season"
 
 # Same trees as the tier classifier, but one yes/no output. No class weights:
@@ -74,7 +79,7 @@ def train_hurdle(pool: pd.DataFrame, features: list[str], n_seeds: int = DEFAULT
     # Down-weight the two most recent classes (careers still short), as train_value_regressor does
     weight = np.where(made["draft_year_col"] >= made["draft_year_col"].max() - 1, 0.5, 1.0)
     regressor = _fit_seeds(xgb.XGBRegressor, REGRESSOR_PARAMS, made[features],
-                           made[VALUE_TARGET].to_numpy(), weight, n_seeds)
+                           made[VALUE_TARGET].clip(lower=0).to_numpy(), weight, n_seeds)
     return classifier, regressor
 
 

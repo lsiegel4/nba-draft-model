@@ -92,7 +92,10 @@ DEFAULT_SEEDS = 5
 BLEND_TIER_WEIGHT = 0.75
 
 # NBA outcome columns used to grade boards (headline: career VORP per season)
-OUTCOME_COLS = ["vorp_per_season", "peak_vorp_3yr", "peak_vorp_1yr", "value_z"]
+OUTCOME_COLS = ["vorp_per_season", "peak_vorp_3yr", "peak_vorp_1yr", "value_z", "career_mp"]
+
+# nba_order compares players with at least this many career minutes (the hurdle model's NBA bar)
+NBA_ORDER_MIN_MINUTES = 500
 
 
 class SeedEnsemble:
@@ -155,6 +158,17 @@ def final_season_mask(df: pd.DataFrame) -> pd.Series | None:
     return flag == 1
 
 
+def nba_order(value: np.ndarray, score: np.ndarray) -> float:
+    """
+    How often `score` puts two NBA players from the same class in the right order,
+    weighted by the gap in their value (ties in score count half). 0.5 = coin flip.
+    """
+    gap = value[:, None] - value[None, :]
+    agree = (np.sign(gap * (score[:, None] - score[None, :])) + 1) / 2
+    weight = np.abs(gap)
+    return float((weight * agree).sum() / weight.sum()) if weight.sum() > 0 else float("nan")
+
+
 def ranking_metrics(
     probs: np.ndarray | None,
     picks: np.ndarray,
@@ -173,6 +187,10 @@ def ranking_metrics(
                       career). HEADLINE: undrafted NBA players count, market-blind.
       ndcg60_peak   — NDCG@60, relevance = peak 3-yr VORP (else 1-yr, else career)
       ndcg60_z      — NDCG@60, relevance = value_z composite (0 = replacement level; clipped at 0)
+      nba_order     — share of NBA-player pairs in the right order, weighted by their gap in
+                      career VORP (≥ 0). Uses every NBA player, so it is less noisy than NDCG,
+                      which mostly depends on where 2–3 stars land. Use it to judge small
+                      model changes. Says nothing about non-NBA players ranked too high.
       draft_auc     — AUC of score for drafted vs. undrafted
       lottery_auc   — AUC of p_lottery for pick ≤ 14
       spearman_pick — Spearman(score, pick) among drafted (sign flipped: higher = better)
@@ -212,6 +230,9 @@ def ranking_metrics(
         for key, val in (("ndcg60_value", career), ("ndcg60_peak", peak), ("ndcg60_z", composite)):
             rel_v = val.fillna(0).clip(lower=0).to_numpy()
             out[key] = ndcg_score(rel_v[None, :], tier_score[None, :], k=60)
+        minutes = pd.to_numeric(outcomes["career_mp"], errors="coerce").fillna(0)
+        nba = (minutes >= NBA_ORDER_MIN_MINUTES).to_numpy()
+        out["nba_order"] = nba_order(career.fillna(0).clip(lower=0).to_numpy()[nba], tier_score[nba])
     return out
 
 
@@ -369,6 +390,7 @@ def print_metrics(m: dict, indent: str = "  ") -> None:
     print(f"{indent}NDCG@60 (rel = career VORP):   {m.get('ndcg60_value', float('nan')):.3f}   ← headline")
     print(f"{indent}NDCG@60 (rel = peak VORP):     {m.get('ndcg60_peak', float('nan')):.3f}")
     print(f"{indent}NDCG@60 (rel = value_z):       {m.get('ndcg60_z', float('nan')):.3f}")
+    print(f"{indent}NBA players in right order:    {m.get('nba_order', float('nan')):.3f}   ← steadier; judge small changes on this")
     print(f"{indent}Draft AUC (board score):       {m.get('draft_auc', float('nan')):.3f}")
     if "lottery_auc" in m:
         print(f"{indent}Lottery AUC (p_lottery):       {m['lottery_auc']:.3f}")

@@ -163,8 +163,9 @@ def hurdle_cv(pool: pd.DataFrame, features: list[str], years: list[int],
     """
     Forward-chaining CV, as forward_chain_cv: for each test year, fit both parts
     on earlier years only and grade the test year's expected-value board.
+    results["boards"] holds every test year's scored players.
     """
-    per_year = []
+    per_year, boards = [], []
     for test_year in years:
         train = pool[pool["draft_year_col"] < test_year]
         test = pool[pool["draft_year_col"] == test_year]
@@ -175,13 +176,14 @@ def hurdle_cv(pool: pd.DataFrame, features: list[str], years: list[int],
         m = _class_metrics(test, p_nba, score)
         m["year"] = test_year
         per_year.append(m)
+        boards.append(test[["player_name", "team", "draft_year_col"]].assign(p_nba=p_nba, exp_value=score))
         if verbose:
             print(f"  {test_year}: n={m['n_test']}, made={m['n_made']} | "
                   f"NDCG@60(value)={m['ndcg60_value']:.3f} (z)={m['ndcg60_z']:.3f} NBA AUC={m.get('nba_auc', float('nan')):.3f} "
                   f"mean P={m['mean_p_nba']:.3f} vs {m['made_rate']:.3f} | "
                   f"draft AUC={m.get('draft_auc', float('nan')):.3f} NDCG@60(pick)={m['ndcg60']:.3f}")
     per_year = pd.DataFrame(per_year)
-    results = {"per_year": per_year}
+    results = {"per_year": per_year, "boards": pd.concat(boards, ignore_index=True)}
     results.update(per_year.drop(columns=["year", "n_test", "n_drafted", "n_made"]).mean().to_dict())
     return results
 
@@ -279,6 +281,9 @@ def run(predict_year: int | None = None, n_seeds: int = DEFAULT_SEEDS, z: bool =
     print("\n── CV Summary (final-season population, mean of per-year metrics) ──")
     print_metrics(cv_results, indent="")
     print_calibration(cv_results, indent="")
+    # Out-of-sample boards for past classes, read by steals_reaches.py
+    cv_results["boards"].rename(columns={"exp_value": exp_col}).to_csv(
+        DATA_FEATURES / f"cv_hurdle{value_suffix}{suffix}.csv", index=False)
 
     # NBA outcomes are immature after TRAIN_YEARS, so (as in hybrid mode) the
     # TRAIN_YEARS model is used for both the holdout and the prediction year

@@ -503,21 +503,57 @@ def attach_nba_labels(combined: pd.DataFrame, nba_careers: pd.DataFrame) -> pd.D
 # Final-season flag
 # ---------------------------------------------------------------------------
 
+# Longest break between two IDs that can still be the same college player
+MAX_YEARS_AWAY = 4
+
+
+def last_seasons(torvik_all: pd.DataFrame) -> pd.Series:
+    """
+    torvik_id → last season the player appears in (any team, any minutes).
+
+    Some returners get a different torvik_id. Another ID counts as the same
+    player if the name and height match, the two IDs never share a season, and
+    the class moved up by 1 … the number of seasons away (MAX_YEARS_AWAY at most).
+    """
+    cols = ["torvik_id", "season_year", "height_str"]
+    rows = torvik_all[cols].assign(name=torvik_all["player_name"].map(normalize_name),
+                                   cls=torvik_all["class_year"].map(encode_class_year))
+    rows = rows[(rows["cls"] > 0) & rows["height_str"].notna()]
+    last = torvik_all.groupby("torvik_id")["season_year"].max()
+
+    ends = rows[rows["season_year"] == rows["torvik_id"].map(last)]
+    pairs = ends.merge(rows, on=["name", "height_str"], suffixes=("", "_later"))
+    pairs["gap"] = pairs["season_year_later"] - pairs["season_year"]
+    # Judge each other ID by its first season after this one ended
+    pairs = pairs[pairs["gap"] > 0].sort_values("gap").drop_duplicates(["torvik_id", "torvik_id_later"])
+    pairs = pairs[(pairs["gap"] <= MAX_YEARS_AWAY)
+                  & (pairs["cls_later"] - pairs["cls"]).between(1, pairs["gap"])]
+
+    seasons = torvik_all.groupby("torvik_id")["season_year"].agg(set)
+    for old, new in pairs[["torvik_id", "torvik_id_later"]].itertuples(index=False):
+        if not seasons[old] & seasons[new]:
+            last[old] = max(last[old], last[new])
+    return last
+
+
 def add_final_season_flag(
     prospects: pd.DataFrame,
     torvik_all: pd.DataFrame,
     season_year: int,
+    last_season: pd.Series,
 ) -> pd.DataFrame:
     """
-    is_final_season = 1 if the torvik_id has no row at all (any team, any
-    minutes) in season_year + 1, 0 if it does, NaN if season_year + 1 data
-    doesn't exist yet. Transfers keep their torvik_id, so they count as returning.
+    is_final_season = 1 if the player never appears again after season_year
+    (last_seasons), 0 if he does (including after a year off), NaN if
+    season_year + 1 data doesn't exist yet.
+
+    For the newest class only one, possibly unfinished, later season exists, so
+    a returner who hasn't played yet (injury, redshirt) still counts as final.
     """
-    next_ids = torvik_all.loc[torvik_all["season_year"] == season_year + 1, "torvik_id"]
-    if next_ids.empty:
+    if not (torvik_all["season_year"] == season_year + 1).any():
         prospects["is_final_season"] = np.nan
     else:
-        prospects["is_final_season"] = (~prospects["torvik_id"].isin(set(next_ids))).astype(int)
+        prospects["is_final_season"] = (prospects["torvik_id"].map(last_season) <= season_year).astype(int)
     return prospects
 
 
@@ -722,6 +758,7 @@ def run(years: list[int] | None = None, prospect_only: bool = False) -> pd.DataF
     nba_review = []
     # Every team each Torvik player appeared for, so NBA.com colleges match transfers
     torvik_teams = torvik_all.groupby("torvik_id")["team"].agg(lambda t: set(t.dropna())).to_dict()
+    last_season = last_seasons(torvik_all)
     for year in sorted(years):
         print(f"\n── {year} ──")
         prospects = build_prospect_pool(torvik_all, year)
@@ -730,9 +767,9 @@ def run(years: list[int] | None = None, prospect_only: bool = False) -> pd.DataF
             print(f"  No Torvik data for {year} — skipping.")
             continue
 
-        prospects = add_final_season_flag(prospects, torvik_all, year)
+        prospects = add_final_season_flag(prospects, torvik_all, year, last_season)
         if prospects["is_final_season"].notna().any():
-            print(f"  Final college season (no Torvik row in {year + 1}): "
+            print(f"  Final college season (no later Torvik row): "
                   f"{int(prospects['is_final_season'].sum())}")
         else:
             print(f"  Final-season flag unknown (no Torvik data for {year + 1})")
@@ -815,7 +852,7 @@ def run(years: list[int] | None = None, prospect_only: bool = False) -> pd.DataF
     print(f"Undrafted NBA links ({len(nba_review)} rows) → {nba_review_path}")
     drafted_returning = combined[(combined["drafted"] == 1) & (combined["is_final_season"] == 0)]
     if not drafted_returning.empty:
-        print(f"\nWARNING: {len(drafted_returning)} drafted rows have a Torvik row the next season:")
+        print(f"\nWARNING: {len(drafted_returning)} drafted rows have a later Torvik row:")
         print(drafted_returning[["player_name", "team", "draft_year_col", "pick_number"]].to_string(index=False))
 
     # Summary

@@ -66,6 +66,10 @@ HURDLE_MIN_MINUTES = 500
 # (matches the headline metric's relevance)
 VALUE_TARGET = "vorp_per_season"
 
+# Lowest value-if-made a player can be given. The regressor can predict slightly
+# below 0, and P × a negative number ranks likely NBA players under everyone else.
+MIN_VALUE_IF_NBA = 0.05
+
 # Same trees as the tier classifier, but one yes/no output. No class weights:
 # exp_vorp multiplies P by a value, so P must stay a calibrated probability.
 NBA_CLASSIFIER_PARAMS = {k: v for k, v in CLASSIFIER_PARAMS.items() if k != "num_class"}
@@ -105,7 +109,7 @@ def hurdle_score(p_nba, proj_value) -> np.ndarray:
 def predict_hurdle(classifier, regressor, X: pd.DataFrame) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """(p_nba, value if made, exp_vorp) for each row of X."""
     p_nba = classifier.predict_proba(_model_cols(classifier, X))[:, 1]
-    proj = regressor.predict(_model_cols(regressor, X))
+    proj = np.maximum(regressor.predict(_model_cols(regressor, X)), MIN_VALUE_IF_NBA)
     return p_nba, proj, hurdle_score(p_nba, proj)
 
 
